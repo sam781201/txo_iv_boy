@@ -274,6 +274,10 @@ def self_test(legacy):
     example=now.replace(year=2026,month=12,day=16)
     assert legacy.parse_native_option("TXO36500L6",example)[2].day==16
     assert legacy.parse_native_option("TXX36500X6",example)[2].day==18
+    assert legacy.parse_native_option("TXX36500X6-N",example)==(False,36500.0,legacy.nth_weekday(2026,12,4,3).replace(hour=13,minute=30,tzinfo=legacy.TAIPEI))
+    assert legacy.parse_native_option("TXO36500L6-O",example)[0] is True
+    assert legacy.parse_native_option("TXO-R",example) is None
+    assert legacy.parse_native_option("TX215700A4-O",example.replace(year=2024,month=1,day=8))[2].day==10
     def row(i,fut,low,high,c,p,ca,pa):
         return dict(ts=(now+timedelta(minutes=i*5)).isoformat(),session_id="test/day",expiry="test",fut_id="TX",
           fut=fut,low=low,high=high,wings={"C15":{"iv":c},"P15":{"iv":p}},call_act=ca,put_act=pa,ratio=ca/pa)
@@ -316,7 +320,7 @@ def run(legacy):
         if not number(forward):raise ValueError("unusable option parity / timestamp")
     except Exception as e:
         s["fail"]=s.get("fail",0)+1;save(s)
-        print("V4 即時資料不可用，停止訊號："+type(e).__name__+(" "+str(e) if isinstance(e,ValueError) else ""))
+        print("V4 即時資料不可用，停止訊號："+type(e).__name__+(" "+str(e) if isinstance(e,(ValueError,RuntimeError)) else ""))
         if force or s["fail"] in (1,3):
             deliver(legacy,f"TXO IV V4 資料品質警報：即時行情不可驗證，暫停判讀（連續 {s['fail']} 次）。Telegram 可運作不代表行情正常。",dry)
         return 1

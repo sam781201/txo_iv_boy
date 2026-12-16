@@ -211,9 +211,9 @@ def expiry_datetime(code, fallback_year=None):
 # ---------- 期交所行情資訊網 ----------
 def mis_quote_list(session, market_type, symbol_type, kind_id, cid, expire=""):
     payload = {
-        "MarketType": market_type, "SymbolType": symbol_type, "KindID": kind_id,
-        "CID": cid, "ExpireMonth": expire, "RowSize": "全部", "PageNo": "",
-        "SortColumn": "", "AscDesc": "A",
+        "MarketType": int(market_type), "SymbolType": symbol_type, "CID": cid,
+        **({"ExpireMonth": expire} if expire else {}),
+        **({"KindID": kind_id, "RowSize": "全部", "PageNo": "", "SortColumn": "", "AscDesc": "A"} if kind_id else {}),
     }
     last_err = None
     for attempt in range(4):
@@ -238,7 +238,7 @@ def mid_or_last(q):
 
 def parse_native_option(sid, now):
     """TAIFEX native code: TXO/TX1/... + strike + A-L(C)/M-X(P) + year digit."""
-    match = re.fullmatch(r"(TX[O1245UVXYZ])(\d{4,6})([A-X])(\d)", sid.strip().upper())
+    match = re.fullmatch(r"(TX[O1245UVXYZ])(\d{4,6})([A-X])(\d)(?:-[ON])?", sid.strip().upper())
     if not match:
         return None
     product, strike, letter, digit = match.groups()
@@ -271,8 +271,8 @@ def fetch_live():
     fut = None
     for q in fut_list:
         sid = q.get("SymbolID", "")
-        if sid.endswith("-S") or sid.endswith("-P"):
-            continue  # 現貨
+        if not re.fullmatch(r"TXF[A-L]\d(?:-[FM])?", sid):
+            continue  # 排除現貨摘要與非單月契約
         if fnum(q.get("CLastPrice")):
             fut = q
             break
@@ -281,16 +281,21 @@ def fetch_live():
     F = fnum(fut["CLastPrice"])
 
     opt_list = []
-    for kind in ("2", "", "1"):
+    # The first row is a market summary (TXO-Q/R), not an option contract.
+    # Minimal request follows the publicly documented example/fixture client.
+    for kind in ("", "2", "1"):
         try:
-            opt_list = mis_quote_list(s, market_type, "O", kind, "TXO")
+            candidate = mis_quote_list(s, market_type, "O", kind, "TXO")
         except RuntimeError:
-            opt_list = []
-        if opt_list:
+            continue
+        actual = [q for q in candidate if parse_native_option(str(q.get("SymbolID") or ""), now)]
+        print(f"MIS option rows={len(candidate)}, native contracts={len(actual)}, kind={kind!r}, sample={[q.get('SymbolID') for q in candidate[:6]]}")
+        if actual:
+            opt_list = actual
             break
-        time.sleep(2)
+        time.sleep(1)
     if not opt_list:
-        raise RuntimeError("找不到台指選擇權報價")
+        raise RuntimeError("MIS 未回傳可辨識的逐履約價契約")
 
     # 解析選擇權序列
     parsed = []
@@ -333,7 +338,10 @@ def fetch_live():
         raise RuntimeError("無未到期選擇權契約")
     expiry = future_exps[0]
     chain = [p for p in parsed if p["expiry"] == expiry]
-    atm = min({p["strike"] for p in chain}, key=lambda k: abs(k - F))
+    paired = {p["strike"] for p in chain if p["is_call"]} & {p["strike"] for p in chain if not p["is_call"]}
+    if not paired:
+        raise RuntimeError("最近到期無成對 CALL/PUT 報價")
+    atm = min(paired, key=lambda k: abs(k - F))
     call = next((p for p in chain if p["strike"] == atm and p["is_call"]), None)
     put = next((p for p in chain if p["strike"] == atm and not p["is_call"]), None)
     if not call or not put:
@@ -515,12 +523,27 @@ def send_telegram(text):
     r = requests.post(url, json={"chat_id": chat_id, "text": text,
                                  "disable_web_page_preview": True}, timeout=20)
     try:
-        ok = bool(r.json().get("ok"))
-    except Exception:  # noqa: BLE001
-        ok = False
+        payload = r.json()
+        ok = payload.get("ok") is True
+        description = str(payload.get("description", ""))
+    except (ValueError, AttributeError):
+        ok, description = False, "non-JSON response"
     print(f"Telegram HTTP {r.status_code}, ok={ok}")
     if not ok:
-        raise RuntimeError(f"Telegram 傳送失敗 HTTP {r.status_code}")
+        # Only print bounded diagnostic classes, never raw response/URL/credentials.
+        text = description.lower()
+        reason = next((label for pattern,label in (
+            ("bot was blocked", "使用者封鎖 Bot"),
+            ("bot can\'t initiate conversation", "尚未對 Bot 按 Start"),
+            ("bot was kicked", "Bot 已被移出聊天"),
+            ("bot is not a member", "Bot 不在目標聊天內"),
+            ("not enough rights", "Bot 缺少發送權限"),
+            ("chat not found", "找不到目標聊天"),
+            ("user is deactivated", "目標帳號已停用"),
+            ("unauthorized", "Token 驗證失敗"),
+            ("non-json response", "非 JSON 回應，可能是網路代理拒絕"),
+        ) if pattern in text), "Telegram 拒絕請求，未辨識具體原因")
+        raise RuntimeError(f"Telegram 傳送失敗 HTTP {r.status_code}：{reason}")
     return ok
 
 
