@@ -242,8 +242,91 @@ def export(s):
 def format_iv(x):
     return f"{100*x:.1f}%" if number(x) else "缺值"
 
+def analysis_lines(row, prior, active):
+    """Explain observed evidence, not a forecast or a calibrated trading score."""
+    history=[p for p in prior if same(row,p) and minutes(row,p)>0]
+    hist=sorted(history,key=lambda p:p["ts"])
+    ref={}
+    for h in HORIZONS:
+        eligible=[p for p in hist if abs(minutes(row,p)-h)<=2]
+        if eligible:ref[h]=min(eligible,key=lambda p:abs(minutes(row,p)-h))
+    c,p=iv(row,"C"),iv(row,"P")
+    rr=c-p if None not in (c,p) else None
+    horizon=next((h for h in (15,10,5,30) if h in ref),None)
+    old=ref.get(horizon)
+    move=row["fut"]-old["fut"] if old else None
+    dc=c-iv(old,"C") if old and None not in (c,iv(old,"C")) else None
+    dp=p-iv(old,"P") if old and None not in (p,iv(old,"P")) else None
+    dr=dc-dp if None not in (dc,dp) else None
+    ratio=row.get("ratio")
+    prev=hist[-1] if hist else None
+    prev_ratio=prev.get("ratio") if prev and minutes(row,prev)<=20 else None
+    lines=["【盤勢分析】"]
+    # Signal priority is explicit, not probability; simultaneous conflict is never hidden.
+    bull=any(k in active for k in "ABC"); bear=any(k in active for k in "DEF")
+    price_up=move is not None and move>=100
+    price_down=move is not None and move<=-100
+    up_activity=number(ratio) and ratio>=1.5
+    down_activity=number(ratio) and ratio<=2/3
+    if bull and bear:
+        outlook="多空訊號互相衝突，方向未確認"
+    elif "C" in active:outlook="多方加速條件成立"
+    elif "F" in active:outlook="空方加速條件成立"
+    elif "B" in active:outlook="多方轉折條件成立"
+    elif "E" in active:outlook="空方轉折條件成立"
+    elif "A" in active:outlook="出現底部背離候選，反轉仍待確認"
+    elif "D" in active:outlook="出現頂部背離候選，反轉仍待確認"
+    elif not old:outlook="歷史樣本不足，尚不能確認趨勢"
+    elif price_up and up_activity:outlook="短線偏強，Call成交活動同步偏高"
+    elif price_down and down_activity:outlook="短線偏弱，Put成交活動同步偏高"
+    elif price_up:outlook="期貨短線上漲，成交活動未充分確認"
+    elif price_down:outlook="期貨短線下跌，成交活動未充分確認"
+    else:outlook="短線方向未明，尚無明顯加速確認"
+    lines.append("結論："+outlook+"。")
+    if old:
+        actual=minutes(row,old)
+        lines.append(f"價格：近{actual:.1f}分鐘 {move:+.0f}點（參考門檻±100點），"+("向上" if move>0 else "向下" if move<0 else "持平")+"。")
+    else:lines.append("價格：尚無可比較的5/10/15/30分鐘同契約快照。")
+    if rr is None:lines.append("IV偏斜：15Δ雙邊資料不足，無法判讀。")
+    elif rr<=-.03:lines.append(f"IV偏斜：Put較Call高{abs(rr)*100:.1f}pp，下跌風險溢價較高；不等於即將下跌。")
+    elif rr>=.03:lines.append(f"IV偏斜：Call較Put高{rr*100:.1f}pp，上漲風險溢價較高；不等於即將上漲。")
+    else:lines.append(f"IV偏斜：雙邊差{rr*100:+.1f}pp，相對溢價接近。")
+    if None not in (dc,dp):
+        if dc>=.03 and dp>=.03:desc="雙邊IV升溫，波動溢價增加，方向未定"
+        elif dc<=-.03 and dp<=-.03:desc="雙邊IV降溫，恐慌或事件溢價消退；仍可能有趨勢行情"
+        elif dr>=.03:desc="Call相對溢價增加，留意向上風險重新定價"
+        elif dr<=-.03:desc="Put相對溢價增加，留意向下風險重新定價"
+        else:desc="IV變化未達明顯異動門檻"
+        lines.append(f"IV動態：近{minutes(row,old):.1f}分鐘 C {dc*100:+.1f}／P {dp*100:+.1f}pp，{desc}。")
+    else:lines.append("IV動態：歷史雙邊IV不足，不能將目前偏斜當作IV正在上升。")
+    if number(ratio):
+        activity="Call較活絡" if up_activity else "Put較活絡" if down_activity else "雙邊活動相對接近"
+        shift=f"，前次{prev_ratio:.2f}→目前{ratio:.2f}" if number(prev_ratio) else ""
+        lines.append(f"成交活動：{activity}（C/P {ratio:.2f}{shift}）；不能判定主動買入或賣出。")
+    else:lines.append("成交活動：缺少有效增量或分母為零，暫不判讀。")
+    # Pre-warning conditions only; don't call a bottom before price confirms.
+    if prev and minutes(row,prev)<=8:
+        if number(row.get("low")) and number(prev.get("low")) and row["low"]<prev["low"]:
+            lines.append("低點觀察："+("創新低且Put IV較早期下降，留意空方衰竭；仍可能再破底。" if dp is not None and dp<0 else "交易時段低點再下移，尚無止跌確認。"))
+        if number(row.get("high")) and number(prev.get("high")) and row["high"]>prev["high"]:
+            lines.append("高點觀察："+("創新高且Call IV較早期下降，留意多方衰竭；仍可能再創高。" if dc is not None and dc<0 else "交易時段高點上移，尚無見頂確認。"))
+    # Only observed levels; not claims of support/resistance or future targets.
+    recent=[x["fut"] for x in hist if minutes(row,x)<=15]
+    if len(recent)>=2:
+        lo,hi=min(recent),max(recent)
+        lines.append(f"近15分已觀測取樣區間：{lo:,.0f}～{hi:,.0f}（不是真實5分K高低）。")
+        lines.append(f"後續觀察：站上{hi:,.0f}且C/P≥2，留意上攻加速；跌破{lo:,.0f}且C/P≤0.5，留意下跌加速。單次突破不保證延續。")
+    else:
+        lines.append("後續觀察：累積同契約快照後，檢查前高低突破及成交活動是否同步。")
+    if bull and not bear:lines.append("失效觀察：再創低且Put IV回升、Put活動增加，需重新評估多方訊號。")
+    elif bear and not bull:lines.append("失效觀察：再創高且Call IV回升、Call活動增加，需重新評估空方訊號。")
+    if row.get("session_id","").endswith("/night"):
+        lines.append("夜盤模式：僅觀察急動及IV異動，A～F日盤訊號未啟用。")
+    lines.append("研究門檻尚未多日驗證；不是方向機率或交易指令。")
+    return lines
+
 def message(row,prior,active,new,now):
-    lines=[f"TXO IV V4｜{now:%m/%d %H:%M} 台灣",f"行情時間 {row['ts'][11:19]}｜{row['session_id']}｜到期 {row['expiry'][:10]}",
+    lines=[f"TXO IV V4.3｜{now:%m/%d %H:%M} 台灣",f"行情時間 {row['ts'][11:19]}｜{row['session_id']}｜到期 {row['expiry'][:10]}",
            f"台指期 {row['fut']:,.0f}｜合成遠期 {row['forward']:,.0f}" if number(row.get("forward")) else f"台指期 {row['fut']:,.0f}｜合成遠期缺值"]
     for d in (10,15,25):
         c,p=(row.get("wings",{}).get(s+str(d),{}).get("iv") for s in ("C","P"))
@@ -258,6 +341,7 @@ def message(row,prior,active,new,now):
     lines.append(f"C/P同履約價成交口數增量比 {ratio:.2f}" if number(ratio) else "C/P成交增量缺值／零分母")
     lines.append("新訊號："+("、".join(k+" "+NAMES[k] for k in new) or "無"))
     lines.append("目前成立："+("、".join(k+" "+NAMES[k] for k in active) or "無"))
+    lines.extend(analysis_lines(row,prior,active))
     lines.append("資料為行情快照，非連續5分K；成交口數非主動買賣。訊號未經多日驗證。")
     return "\n".join(lines)
 
@@ -293,6 +377,10 @@ def self_test(legacy):
     rows=[row(0,35000,34900,35100,.8,.9,10,30),row(1,34900,34890,35100,.7,.8,12,25),
           row(2,34890,34880,35100,.65,.75,15,20),row(3,35000,34870,35100,.6,.7,30,15)]
     assert signals(rows)["A"] and signals(rows)["B"]
+    assert "歷史樣本不足" in "\n".join(analysis_lines(rows[0],[],[]))
+    assert "多方轉折條件成立" in "\n".join(analysis_lines(rows[-1],rows[:-1],["A","B"]))
+    assert "互相衝突" in "\n".join(analysis_lines(rows[-1],rows[:-1],["A","D"]))
+    assert "IV動態" in "\n".join(analysis_lines(rows[-1],rows[:-1],[]))
     mirrored=[]
     for a in rows:
         b=dict(a,fut=72000-a["fut"],low=72000-a["high"],high=72000-a["low"],call_act=a["put_act"],put_act=a["call_act"],ratio=1/a["ratio"],
