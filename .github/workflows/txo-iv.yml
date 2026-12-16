@@ -48,7 +48,7 @@ jobs:
       - run: python main.py --self-test
   analyze:
     # Exact one-time deployment test; ordinary pushes remain CI-only.
-    if: github.event_name != 'push' || (github.event_name == 'push' && github.event.head_commit.message == 'V4.4: user-requested one-time Telegram full report test' && github.run_attempt == 1)
+    if: github.event_name != 'push' || (github.event_name == 'push' && github.event.head_commit.message == 'V4.4 one-time Telegram report test' && github.run_attempt == 1)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -79,7 +79,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_TEST_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.telegram_test_only && '1' || '0' }}
-          FORCE_SEND: ${{ (github.event_name == 'workflow_dispatch' && inputs.force_send || (github.event_name == 'push' && github.event.head_commit.message == 'V4.4: user-requested one-time Telegram full report test' && github.run_attempt == 1)) && '1' || '0' }}
+          FORCE_SEND: ${{ (github.event_name == 'workflow_dispatch' && inputs.force_send || (github.event_name == 'push' && github.event.head_commit.message == 'V4.4 one-time Telegram report test' && github.run_attempt == 1)) && '1' || '0' }}
         run: python main.py
 
       - name: 保存狀態檔
