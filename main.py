@@ -236,6 +236,29 @@ def mid_or_last(q):
     return last
 
 
+def parse_native_option(sid, now):
+    """TAIFEX native code: TXO/TX1/... + strike + A-L(C)/M-X(P) + year digit."""
+    match = re.fullmatch(r"(TX[O1245UVXYZ])(\d{4,6})([A-X])(\d)", sid.strip().upper())
+    if not match:
+        return None
+    product, strike, letter, digit = match.groups()
+    index = ord(letter) - ord("A")
+    month, is_call = index % 12 + 1, index < 12
+    years = [y for y in range(now.year-1, now.year+3) if y % 10 == int(digit)]
+    if len(years) != 1:
+        return None
+    year = years[0]
+    code = product[-1]
+    if code in "UVXYZ":
+        weekday, n = 4, "UVXYZ".index(code)+1
+    else:
+        weekday, n = 2, 3 if code == "O" else int(code)
+    date = nth_weekday(year, month, weekday, n)
+    if date.month != month:
+        return None
+    return is_call, float(strike), date.replace(hour=13, minute=30, tzinfo=TAIPEI)
+
+
 def fetch_live():
     """回傳 dict 或丟出例外。"""
     now = now_taipei()
@@ -286,7 +309,11 @@ def fetch_live():
             if 0.5 * F < v < 1.5 * F:
                 strike = v
                 break
-        exp = expiry_datetime(sid) or expiry_datetime(name)
+        native = parse_native_option(sid, now)
+        if native:
+            is_call, strike, exp = native
+        else:
+            exp = expiry_datetime(sid) or expiry_datetime(name)
         price = mid_or_last(q)
         if is_call is None or strike is None or exp is None or price is None:
             continue
@@ -297,6 +324,8 @@ def fetch_live():
             "quote_time": str(q.get("CTime") or ""), "quote_date": str(q.get("CDate") or ""),
         })
     if not parsed:
+        sample = opt_list[0] if opt_list else {}
+        print("MIS option diagnostic:", sorted(sample.keys()), {k:sample.get(k) for k in ("SymbolID","DispCName","CDate","CTime")})
         raise RuntimeError("選擇權報價解析失敗（欄位格式可能已變更）")
 
     future_exps = sorted({p["expiry"] for p in parsed if p["expiry"] > now})

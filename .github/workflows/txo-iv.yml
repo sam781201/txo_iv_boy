@@ -1,6 +1,9 @@
 name: 台指選擇權 IV V4 -> Telegram
 
 on:
+  push:
+    branches: [main]
+    paths: ["main.py", "radar_v4.py", ".github/workflows/txo-iv.yml"]
   schedule:
     # GitHub cron 使用 UTC。台灣時間 = UTC+8。
     # 週一至週五台灣時間 08:45-13:35 每 5 分鐘執行一次 (UTC 00:45-05:35)。
@@ -32,7 +35,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -m py_compile main.py radar_v4.py
+      - run: python main.py --self-test
   analyze:
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

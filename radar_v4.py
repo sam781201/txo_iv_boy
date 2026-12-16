@@ -262,7 +262,7 @@ def deliver(legacy,msg,dry):
     try:legacy.send_telegram(msg)
     except Exception as e:
         # requests errors can contain a URL with the bot token; never print raw error.
-        raise RuntimeError("Telegram 發送失敗："+type(e).__name__) from None
+        raise RuntimeError("Telegram 發送失敗："+(str(e) if isinstance(e,RuntimeError) and str(e).startswith("Telegram 傳送失敗 HTTP ") else type(e).__name__)) from None
 
 def self_test(legacy):
     F,K,T,vol=36000,36500,.002,.5
@@ -271,6 +271,9 @@ def self_test(legacy):
     now=legacy.now_taipei().replace(hour=10,minute=0,second=0,microsecond=0)
     assert fresh(stamp(now.strftime("%Y%m%d"),"100000",now),now)
     assert not fresh(stamp(now.strftime("%Y%m%d"),"090000",now),now)
+    example=now.replace(year=2026,month=12,day=16)
+    assert legacy.parse_native_option("TXO36500L6",example)[2].day==16
+    assert legacy.parse_native_option("TXX36500X6",example)[2].day==18
     def row(i,fut,low,high,c,p,ca,pa):
         return dict(ts=(now+timedelta(minutes=i*5)).isoformat(),session_id="test/day",expiry="test",fut_id="TX",
           fut=fut,low=low,high=high,wings={"C15":{"iv":c},"P15":{"iv":p}},call_act=ca,put_act=pa,ratio=ca/pa)
@@ -313,7 +316,7 @@ def run(legacy):
         if not number(forward):raise ValueError("unusable option parity / timestamp")
     except Exception as e:
         s["fail"]=s.get("fail",0)+1;save(s)
-        print("V4 即時資料不可用，停止訊號："+type(e).__name__)
+        print("V4 即時資料不可用，停止訊號："+type(e).__name__+(" "+str(e) if isinstance(e,ValueError) else ""))
         if force or s["fail"] in (1,3):
             deliver(legacy,f"TXO IV V4 資料品質警報：即時行情不可驗證，暫停判讀（連續 {s['fail']} 次）。Telegram 可運作不代表行情正常。",dry)
         return 1
