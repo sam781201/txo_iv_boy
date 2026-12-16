@@ -1,0 +1,66 @@
+name: 台指選擇權盤中 IV 分析 -> Telegram
+
+on:
+  schedule:
+    # GitHub cron 使用 UTC。台灣時間 = UTC+8。
+    # 週一至週五台灣時間 08:45-13:35 每 5 分鐘執行一次 (UTC 00:45-05:35)。
+    # 程式只在觸發 A/B/C 訊號或摘要時間 (08:50/09:30/10:30/11:30/12:30/13:20) 才傳 Telegram，
+    # 其餘執行只更新狀態檔，用來累積 5 分鐘區間歷史。
+    # 注意：GitHub cron 可能延遲數分鐘，尖峰時段甚至更久，不保證準時。
+    - cron: "*/5 0-5 * * 1-5"
+    # 夜盤特別狀況監控（不跑 A/B/C，門檻較高）：台灣時間交易日 15:00-隔日 05:00，
+    # 每 15 分鐘一次以節省 Actions 分鐘數。UTC 07:00-20:45 週一至週五
+    # = 台灣 15:00-04:45；UTC 21:00 = 台灣隔日 05:00（週五夜盤到週六 05:00）。
+    - cron: "*/15 7-20 * * 1-5"
+    - cron: "0 21 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      force_send:
+        description: "強制傳送一則測試/分析訊息到 Telegram"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: txo-iv
+  cancel-in-progress: false
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安裝套件
+        run: pip install -r requirements.txt
+
+      # 狀態檔用 Actions cache 跨執行保存（不 commit 回 repo，避免大量 commit）。
+      # key 每次不同、restore-keys 取最新一份，是官方建議的滾動保存作法。
+      - name: 還原狀態檔
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: txo-iv-state-${{ github.run_id }}
+          restore-keys: |
+            txo-iv-state-
+
+      - name: 執行盤中 IV 分析
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FORCE_SEND: ${{ github.event_name == 'workflow_dispatch' && inputs.force_send && '1' || '0' }}
+        run: python main.py
+
+      - name: 保存狀態檔
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: txo-iv-state-${{ github.run_id }}
