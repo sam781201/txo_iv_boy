@@ -209,24 +209,27 @@ def expiry_datetime(code, fallback_year=None):
 
 
 # ---------- 期交所行情資訊網 ----------
-def mis_quote_list(session, market_type, symbol_type, kind_id, cid, expire=""):
+def mis_quote_list(session, market_type, symbol_type, kind_id, cid, expire="", row_size="全部", page=""):
     payload = {
-        "MarketType": int(market_type), "SymbolType": symbol_type, "CID": cid,
-        **({"ExpireMonth": expire} if expire else {}),
-        **({"KindID": kind_id, "RowSize": "全部", "PageNo": "", "SortColumn": "", "AscDesc": "A"} if kind_id else {}),
+        "MarketType": str(market_type), "SymbolType": symbol_type, "CID": cid,
+        "KindID": kind_id, "ExpireMonth": expire, "RowSize": row_size,
+        "PageNo": page, "SortColumn": "", "AscDesc": "A",
     }
     last_err = None
-    for attempt in range(4):
+    for attempt in range(2):
         try:
-            r = session.post(MIS_URL, json=payload, timeout=20)
+            r = session.post(MIS_URL, json=payload, timeout=12)
             if r.status_code == 200:
-                data = r.json()
-                return data.get("RtData", {}).get("QuoteList", []) or []
+                data = r.json().get("RtData") or {}
+                rows = data.get("QuoteList") or []
+                print(f"MIS {cid}: kind={kind_id!r}, size={row_size!r}, page={page!r}, count={data.get('QuoteCount')}, rows={len(rows)}")
+                return rows
             last_err = f"HTTP {r.status_code}"
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             last_err = type(e).__name__
-        time.sleep(3 * (attempt + 1))
+        time.sleep(1)
     raise RuntimeError(f"mis.taifex getQuoteList 失敗 ({last_err})")
+
 
 
 def mid_or_last(q):
@@ -259,6 +262,89 @@ def parse_native_option(sid, now):
     return is_call, float(strike), date.replace(hour=13, minute=30, tzinfo=TAIPEI)
 
 
+def option_coverage(rows, F, now):
+    """Require the earliest identified live expiry and a meaningful strike band."""
+    groups = {}
+    for q in rows:
+        parsed = parse_native_option(str(q.get("SymbolID") or ""), now)
+        if not parsed:
+            continue
+        call, k, exp = parsed
+        if exp <= now:
+            continue
+        groups.setdefault(exp, {}).setdefault(k, set()).add(call)
+    if not groups:
+        return False, None, 0
+    expiry = min(groups)
+    pairs = [k for k, sides in groups[expiry].items() if len(sides) == 2]
+    near = [k for k in pairs if abs(k-F)<=1000]
+    ok = (len(near)>=10 and any(abs(k-F)<=150 for k in near)
+          and any(k<=F-500 for k in near) and any(k>=F+500 for k in near))
+    return ok, expiry, len(near)
+
+
+def fetch_option_chain(session, market_type, F, now):
+    """Prefer full chain; never accept first ten rows as a complete chain."""
+    found = {}
+    def add(rows):
+        for q in rows:
+            sid = str(q.get("SymbolID") or "")
+            if parse_native_option(sid, now):
+                found[sid] = q
+    def status():
+        ok, expiry, near = option_coverage(found.values(), F, now)
+        print(f"MIS coverage: contracts={len(found)}, futures={F:.0f}, expiry={expiry}, paired strikes within 1000={near}")
+        return ok, expiry
+    for kind in ("2", "", "1"):
+        try:
+            add(mis_quote_list(session, market_type, "O", kind, "TXO"))
+        except RuntimeError as e:
+            print(str(e))
+        ok, expiry = status()
+        if ok:
+            return list(found.values())
+    # Bounded pagination; stop if the server ignores page number.
+    for page in range(1,13):
+        before = len(found)
+        try:
+            add(mis_quote_list(session, market_type, "O", "2", "TXO", row_size="100", page=str(page)))
+        except RuntimeError:
+            break
+        ok, expiry = status()
+        if ok:
+            return list(found.values())
+        if len(found)==before and page>1:
+            break
+    # Exact symbol request for the nearest discovered expiry. No invented prices;
+    # nonexistent contracts are discarded and timestamps checked downstream.
+    ok, expiry = status()
+    if expiry is not None:
+        sample = next((sid for sid in found if parse_native_option(sid,now)[2]==expiry),None)
+        if sample:
+            prefix = sample[:3]
+            suffix = "-O" if str(market_type)=="0" else "-N"
+            month = expiry.month
+            codes = [chr(64+month), chr(76+month)]
+            center = int(round(F/50))*50
+            ids = [f"{prefix}{k}{code}{expiry.year%10}{suffix}"
+                   for k in range(center-2500,center+2501,50) for code in codes]
+            url = MIS_URL.replace("getQuoteList","getQuoteDetail")
+            for i in range(0,len(ids),40):
+                try:
+                    resp=session.post(url,json={"SymbolID":ids[i:i+40]},timeout=12)
+                    resp.raise_for_status()
+                    rows=(resp.json().get("RtData") or {}).get("QuoteList") or []
+                    # Some invalid IDs may be echoed as empty records.
+                    add([q for q in rows if mid_or_last(q) is not None and (fnum(q.get("CBidPrice1")) or fnum(q.get("CAskPrice1")) or fnum(q.get("CLastPrice")))])
+                    print(f"MIS detail batch {i//40+1}: rows={len(rows)}")
+                except (requests.RequestException,ValueError,AttributeError) as e:
+                    print("MIS detail:",type(e).__name__)
+            ok, expiry=status()
+            if ok:
+                return list(found.values())
+    raise RuntimeError("選擇權履約價覆蓋不足：未取得最近到期價平附近完整雙邊報價，停止 IV 判讀")
+
+
 def fetch_live():
     """回傳 dict 或丟出例外。"""
     now = now_taipei()
@@ -280,22 +366,7 @@ def fetch_live():
         raise RuntimeError("找不到台指期報價")
     F = fnum(fut["CLastPrice"])
 
-    opt_list = []
-    # The first row is a market summary (TXO-Q/R), not an option contract.
-    # Minimal request follows the publicly documented example/fixture client.
-    for kind in ("", "2", "1"):
-        try:
-            candidate = mis_quote_list(s, market_type, "O", kind, "TXO")
-        except RuntimeError:
-            continue
-        actual = [q for q in candidate if parse_native_option(str(q.get("SymbolID") or ""), now)]
-        print(f"MIS option rows={len(candidate)}, native contracts={len(actual)}, kind={kind!r}, sample={[q.get('SymbolID') for q in candidate[:6]]}")
-        if actual:
-            opt_list = actual
-            break
-        time.sleep(1)
-    if not opt_list:
-        raise RuntimeError("MIS 未回傳可辨識的逐履約價契約")
+    opt_list = fetch_option_chain(s, market_type, F, now)
 
     # 解析選擇權序列
     parsed = []

@@ -46,6 +46,7 @@ def same(a,b):
 
 def wing_iv(chain, F, T, legacy, now, exchange_time):
     quotes, vols, parity = {}, {}, []
+    bad_spread = bad_time = bad_book = 0
     for p in chain:
         k = p["strike"]
         side = "C" if p["is_call"] else "P"
@@ -54,14 +55,17 @@ def wing_iv(chain, F, T, legacy, now, exchange_time):
             vols[key] = p["volume"]
         b,a = p.get("bid"),p.get("ask")
         if not (number(b) and number(a) and 0 < b <= a):
+            bad_book += 1
             continue
         mid = (a+b)/2
         if (a-b)/mid > MAX_SPREAD:
+            bad_spread += 1
             continue
         qt = stamp(p.get("quote_date") or exchange_time.strftime("%Y%m%d"),p.get("quote_time"),now)
         # A last-trade time is not necessarily a quote update time. Require recent reported time;
         # report that quote timestamps are only proxies when the source does not identify bid/ask time.
         if not fresh(qt, now) or abs((qt-exchange_time).total_seconds()) > MAX_AGE:
+            bad_time += 1
             continue
         quotes[key] = {"k":k,"side":side,"bid":b,"ask":a,"mid":mid}
     for k in sorted({q["k"] for q in quotes.values()},key=lambda k:abs(k-F))[:7]:
@@ -69,6 +73,7 @@ def wing_iv(chain, F, T, legacy, now, exchange_time):
         if c and p:
             parity.append(k+c["mid"]-p["mid"])
     # Same-expiry synthetic forward, r=0; suppress IV if no usable parity or dispersion is excessive.
+    print(f"IV quality: chain={len(chain)}, valid_books={len(quotes)}, no_book={bad_book}, wide_spread={bad_spread}, stale_time={bad_time}, parity_pairs={len(parity)}, dispersion={(max(parity)-min(parity)) if parity else None}")
     if len(parity)<2 or max(parity)-min(parity)>max(100,F*.004):
         return {}, {}, vols, None
     forward = median(parity)
@@ -277,6 +282,10 @@ def self_test(legacy):
     assert legacy.parse_native_option("TXX36500X6-N",example)==(False,36500.0,legacy.nth_weekday(2026,12,4,3).replace(hour=13,minute=30,tzinfo=legacy.TAIPEI))
     assert legacy.parse_native_option("TXO36500L6-O",example)[0] is True
     assert legacy.parse_native_option("TXO-R",example) is None
+    partial=[{"SymbolID":f"TXX{k}{side}6-N"} for k in range(32400,32900,100) for side in ("L","X")]
+    full=[{"SymbolID":f"TXX{k}{side}6-N"} for k in range(35000,37100,100) for side in ("L","X")]
+    assert not legacy.option_coverage(partial,36000,example)[0]
+    assert legacy.option_coverage(full,36000,example)[0]
     assert legacy.parse_native_option("TX215700A4-O",example.replace(year=2024,month=1,day=8))[2].day==10
     def row(i,fut,low,high,c,p,ca,pa):
         return dict(ts=(now+timedelta(minutes=i*5)).isoformat(),session_id="test/day",expiry="test",fut_id="TX",
@@ -322,7 +331,8 @@ def run(legacy):
         s["fail"]=s.get("fail",0)+1;save(s)
         print("V4 即時資料不可用，停止訊號："+type(e).__name__+(" "+str(e) if isinstance(e,(ValueError,RuntimeError)) else ""))
         if force or s["fail"] in (1,3):
-            deliver(legacy,f"TXO IV V4 資料品質警報：即時行情不可驗證，暫停判讀（連續 {s['fail']} 次）。Telegram 可運作不代表行情正常。",dry)
+            detail = str(e) if isinstance(e,(RuntimeError,ValueError)) else type(e).__name__
+            deliver(legacy,f"TXO IV V4.2 資料品質警報：{detail}。暫停判讀（連續 {s['fail']} 次）。",dry)
         return 1
     s["fail"]=0
     row=dict(ts=qt.isoformat(),session_id=sid,expiry=expiry.isoformat(),fut_id=d["fut_id"],
