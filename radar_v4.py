@@ -230,10 +230,15 @@ def export(s):
     fields=["ts","session_id","expiry","fut_id","fut","low","high","forward","call_act","put_act","ratio"]
     wingcols=[side+str(round(t*100)) for side in ("C","P") for t in TARGETS]
     with (DATA/"snapshots.csv").open("w",encoding="utf-8-sig",newline="") as f:
-        w=csv.DictWriter(f,fieldnames=fields+wingcols+["RR15","signals"]);w.writeheader()
+        w=csv.DictWriter(f,fieldnames=fields+wingcols+[k+"_strike" for k in wingcols]+[k+"_actual_delta" for k in wingcols]+["RR15","signals"]);w.writeheader()
         for a in rows:
             line={k:a.get(k) for k in fields}
             line.update({k:a.get("wings",{}).get(k,{}).get("iv") for k in wingcols})
+            for k in wingcols:
+                wing=a.get("wings",{}).get(k,{})
+                contract=wing.get("contract") or ""
+                line[k+"_strike"]=int(contract[1:]) if isinstance(contract,str) and re.fullmatch(r"[CP]\d+",contract) else None
+                line[k+"_actual_delta"]=wing.get("delta")
             c,p=iv(a,"C"),iv(a,"P")
             line["RR15"]=c-p if None not in (c,p) else None
             line["signals"]=",".join(k for k,v in a.get("signals",{}).items() if v)
@@ -325,12 +330,27 @@ def analysis_lines(row, prior, active):
     lines.append("研究門檻尚未多日驗證；不是方向機率或交易指令。")
     return lines
 
+def wing_display(wing, side):
+    contract = wing.get("contract") or ""
+    if isinstance(contract,str) and re.fullmatch(r"[CP]\d+",contract) and contract.startswith(side):
+        strike = f"{int(contract[1:]):,}"
+    else:
+        strike = "履約價缺值"
+    delta = wing.get("delta")
+    actual = f"（實際Δ {abs(delta)*100:.1f}）" if number(delta) else ""
+    return f"{strike} {side} {format_iv(wing.get('iv'))}{actual}"
+
+
 def message(row,prior,active,new,now):
-    lines=[f"TXO IV V4.3｜{now:%m/%d %H:%M} 台灣",f"行情時間 {row['ts'][11:19]}｜{row['session_id']}｜到期 {row['expiry'][:10]}",
+    lines=[f"TXO IV V4.4｜{now:%m/%d %H:%M} 台灣",f"行情時間 {row['ts'][11:19]}｜{row['session_id']}｜到期 {row['expiry'][:10]}",
            f"台指期 {row['fut']:,.0f}｜合成遠期 {row['forward']:,.0f}" if number(row.get("forward")) else f"台指期 {row['fut']:,.0f}｜合成遠期缺值"]
     for d in (10,15,25):
-        c,p=(row.get("wings",{}).get(s+str(d),{}).get("iv") for s in ("C","P"))
-        lines.append(f"{d}Δ C {format_iv(c)} / P {format_iv(p)}"+(f"｜RR {100*(c-p):+.1f}pp" if None not in (c,p) else ""))
+        cw,pw=(row.get("wings",{}).get(s+str(d),{}) for s in ("C","P"))
+        c,p=cw.get("iv"),pw.get("iv")
+        lines.append(f"{d}Δ｜"+(f"RR {100*(c-p):+.1f}pp" if None not in (c,p) else "RR 缺值"))
+        lines.append("  "+wing_display(cw,"C"))
+        lines.append("  "+wing_display(pw,"P"))
+    lines.append("履約價為最接近目標Δ的實際契約；顯示IV為固定Δ插值，非該契約精確IV。")
     for h in HORIZONS:
         matches=[p for p in prior if same(row,p) and abs(minutes(row,p)-h)<=2]
         if matches:
@@ -377,6 +397,8 @@ def self_test(legacy):
     rows=[row(0,35000,34900,35100,.8,.9,10,30),row(1,34900,34890,35100,.7,.8,12,25),
           row(2,34890,34880,35100,.65,.75,15,20),row(3,35000,34870,35100,.6,.7,30,15)]
     assert signals(rows)["A"] and signals(rows)["B"]
+    assert "39,500 C" in wing_display({"contract":"C39500","iv":.49,"delta":.102},"C")
+    assert "履約價缺值" in wing_display({},"P")
     assert "歷史樣本不足" in "\n".join(analysis_lines(rows[0],[],[]))
     assert "多方轉折條件成立" in "\n".join(analysis_lines(rows[-1],rows[:-1],["A","B"]))
     assert "互相衝突" in "\n".join(analysis_lines(rows[-1],rows[:-1],["A","D"]))
