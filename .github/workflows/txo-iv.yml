@@ -1,4 +1,4 @@
-name: 台指選擇權盤中 IV 分析 -> Telegram
+name: 台指選擇權 IV V4 -> Telegram
 
 on:
   schedule:
@@ -19,6 +19,10 @@ on:
         description: "強制傳送一則測試/分析訊息到 Telegram"
         type: boolean
         default: true
+      telegram_test_only:
+        description: "僅測試 Telegram，不依賴行情（請勾 force_send）"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -46,15 +50,19 @@ jobs:
       - name: 還原狀態檔
         uses: actions/cache/restore@v4
         with:
-          path: state.json
-          key: txo-iv-state-${{ github.run_id }}
+          path: v4_data
+          key: txo-iv-v4-${{ github.run_id }}
           restore-keys: |
-            txo-iv-state-
+            txo-iv-v4-
+
+      - name: V4 自我測試
+        run: python main.py --self-test
 
       - name: 執行盤中 IV 分析
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_TEST_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.telegram_test_only && '1' || '0' }}
           FORCE_SEND: ${{ github.event_name == 'workflow_dispatch' && inputs.force_send && '1' || '0' }}
         run: python main.py
 
@@ -62,5 +70,17 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: state.json
-          key: txo-iv-state-${{ github.run_id }}
+          path: v4_data
+          key: txo-iv-v4-${{ github.run_id }}
+
+      - name: 保存研究 CSV 與回測報告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iv-v4-${{ github.run_id }}
+          path: |
+            v4_data/snapshots.csv
+            v4_data/backtest.csv
+            v4_data/backtest.json
+          if-no-files-found: ignore
+          retention-days: 30

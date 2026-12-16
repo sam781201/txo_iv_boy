@@ -1,0 +1,353 @@
+"""V4 snapshot radar. No orders; no claims of continuous ticks or verified dealer GEX."""
+import csv
+import json
+import math
+import os
+import re
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+from statistics import median
+
+VERSION = 4
+DATA = Path("v4_data")
+STATE = DATA / "state.json"
+TARGETS = (.10, .15, .25)
+HORIZONS = (5, 10, 15, 30)
+NAMES = {"A":"底部背離", "B":"多方轉折", "C":"上漲加速",
+         "D":"頂部背離", "E":"空方轉折", "F":"下跌加速"}
+COST = 100.0  # TWD round trip, configurable assumption, includes estimated fees/tax only
+MAX_SPREAD = .35
+MAX_AGE = 180
+MAX_ROWS = 9000
+
+def number(v):
+    return isinstance(v, (int, float)) and math.isfinite(v)
+
+def stamp(date, clock, now):
+    # Exchange time, never silently substitute the job time.
+    ds = re.sub(r"[^0-9]", "", str(date or ""))
+    cs = re.sub(r"[^0-9]", "", str(clock or ""))
+    if len(ds) != 8 or len(cs) < 6:
+        return None
+    try:
+        return datetime.strptime(ds + cs[:6], "%Y%m%d%H%M%S").replace(tzinfo=now.tzinfo)
+    except ValueError:
+        return None
+
+def minutes(a,b):
+    return (datetime.fromisoformat(a["ts"]) - datetime.fromisoformat(b["ts"])).total_seconds()/60
+
+def fresh(t, now, max_age=MAX_AGE):
+    return t is not None and -10 <= (now-t).total_seconds() <= max_age
+
+def same(a,b):
+    return all(a.get(k)==b.get(k) for k in ("session_id","expiry","fut_id"))
+
+def wing_iv(chain, F, T, legacy, now, exchange_time):
+    quotes, vols, parity = {}, {}, []
+    for p in chain:
+        k = p["strike"]
+        side = "C" if p["is_call"] else "P"
+        key = side + str(int(k))
+        if number(p.get("volume")):
+            vols[key] = p["volume"]
+        b,a = p.get("bid"),p.get("ask")
+        if not (number(b) and number(a) and 0 < b <= a):
+            continue
+        mid = (a+b)/2
+        if (a-b)/mid > MAX_SPREAD:
+            continue
+        qt = stamp(p.get("quote_date") or exchange_time.strftime("%Y%m%d"),p.get("quote_time"),now)
+        # A last-trade time is not necessarily a quote update time. Require recent reported time;
+        # report that quote timestamps are only proxies when the source does not identify bid/ask time.
+        if not fresh(qt, now) or abs((qt-exchange_time).total_seconds()) > MAX_AGE:
+            continue
+        quotes[key] = {"k":k,"side":side,"bid":b,"ask":a,"mid":mid}
+    for k in sorted({q["k"] for q in quotes.values()},key=lambda k:abs(k-F))[:7]:
+        c,p = quotes.get("C"+str(int(k))),quotes.get("P"+str(int(k)))
+        if c and p:
+            parity.append(k+c["mid"]-p["mid"])
+    # Same-expiry synthetic forward, r=0; suppress IV if no usable parity or dispersion is excessive.
+    if len(parity)<2 or max(parity)-min(parity)>max(100,F*.004):
+        return {}, {}, vols, None
+    forward = median(parity)
+    if abs(forward-F)>F*.03 or T<=0:
+        return {}, {}, vols, None
+    for key,q in quotes.items():
+        iv=legacy.implied_vol(q["mid"],forward,q["k"],T,q["side"]=="C")
+        if iv is None:
+            continue
+        d1=(math.log(forward/q["k"])+.5*iv*iv*T)/(iv*math.sqrt(T))
+        delta=legacy._ncdf(d1)-(q["side"]=="P")
+        q.update(iv=iv,delta=delta,gamma=math.exp(-.5*d1*d1)/(math.sqrt(2*math.pi)*forward*iv*math.sqrt(T)))
+    wings={}
+    for side in ("C","P"):
+        wing=sorted((q for q in quotes.values() if "iv" in q and
+                     ((side=="C" and q["k"]>=forward) or (side=="P" and q["k"]<=forward))
+                     and q["side"]==side),key=lambda q:abs(q["delta"]))
+        for target in TARGETS:
+            label=side+str(round(target*100))
+            lo=[q for q in wing if abs(q["delta"])<=target]
+            hi=[q for q in wing if abs(q["delta"])>=target]
+            if not lo or not hi: continue
+            x,y=lo[-1],hi[0]
+            dx,dy=abs(x["delta"]),abs(y["delta"])
+            if max(target-dx,dy-target)>.10: continue
+            iv=x["iv"] if dy==dx else x["iv"]+(y["iv"]-x["iv"])*(target-dx)/(dy-dx)
+            nearest=min((x,y),key=lambda q:abs(abs(q["delta"])-target))
+            wings[label]={"iv":iv,"contract":side+str(int(nearest["k"])),"delta":nearest["delta"]}
+    # Retain quoted same-expiry strikes for executable-side snapshot research.
+    return wings, {k:q for k,q in quotes.items() if abs(q["k"]-forward)<=2500}, vols, forward
+
+def volume_delta(cur,prev):
+    # Compare exact matching strikes from a band anchored on the PREVIOUS snapshot.
+    # Never subtract totals of two changing sets.
+    common=set(cur["vols"]) & set(prev["vols"])
+    out=[]
+    for side in ("C","P"):
+        expected={k for k in prev["vols"] if k.startswith(side) and abs(int(k[1:])-prev["fut"])<=1000}
+        keys=expected & common
+        if len(expected)<3 or len(keys)<.9*len(expected):
+            return None,None
+        increments=[cur["vols"][k]-prev["vols"][k] for k in keys]
+        if any(x<0 for x in increments): return None,None
+        out.append(sum(increments))
+    return tuple(out)
+
+def iv(row,side):
+    return row.get("wings",{}).get(side+"15",{}).get("iv")
+
+def signals(rows):
+    s={k:False for k in NAMES}
+    if len(rows)<2:return s
+    c,p=rows[-1],rows[-2]
+    if not same(c,p) or not 3<=minutes(c,p)<=8:return s
+    ci,pi=iv(c,"C"),iv(c,"P")
+    pc,pp=iv(p,"C"),iv(p,"P")
+    cr,pr=c.get("ratio"),p.get("ratio")
+    if None not in (cr,pr,pi,pp):
+        s["B"]=pr<1<=cr and c["fut"]>p["fut"] and pi<pp
+    if None not in (cr,pr,ci,pc):
+        s["E"]=pr>1>=cr and c["fut"]<p["fut"] and ci<pc
+    if len(rows)>=3:
+        t=rows[-3]
+        if same(c,t) and 7<=minutes(c,t)<=13 and None not in (cr,pr):
+            s["C"]=cr>=2 and pr>=1 and c["fut"]>max(p["fut"],t["fut"])
+            s["F"]=cr<=.5 and pr<=1 and c["fut"]<min(p["fut"],t["fut"])
+    if len(rows)>=4:
+        t=rows[-3]
+        if same(c,t) and 7<=minutes(c,t)<=13:
+            vals=(c.get("call_act"),c.get("put_act"),t.get("call_act"),t.get("put_act"))
+            if None not in vals:
+                ca,pa,ta,tb=vals
+                # Actual NEW session extreme from exchange cumulative high/low, not invented 5m OHLC.
+                s["A"]=bool(number(c.get("low")) and number(p.get("low")) and c["low"]<p["low"]
+                     and None not in (pi,iv(t,"P")) and pi<iv(t,"P") and ca>ta and pa<tb)
+                s["D"]=bool(number(c.get("high")) and number(p.get("high")) and c["high"]>p["high"]
+                     and None not in (ci,iv(t,"C")) and ci<iv(t,"C") and pa>tb and ca<ta)
+    return s
+
+def load():
+    try:
+        s=json.loads(STATE.read_text(encoding="utf-8"))
+        if s.get("version")==VERSION:return s
+    except (OSError,ValueError):pass
+    return {"version":VERSION,"rows":[],"fail":0,"notified":[]}
+
+def save(s):
+    DATA.mkdir(exist_ok=True)
+    tmp=STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(s,ensure_ascii=False,allow_nan=False,separators=(",",":")),encoding="utf-8")
+    tmp.replace(STATE)
+
+def session_id(now, session):
+    day=now.date()-(timedelta(days=1) if session=="night" and now.hour<8 else timedelta())
+    return str(day)+"/"+session
+
+def next_sample(rows,i,h):
+    a=rows[i]
+    for j in range(i+1,min(len(rows),i+20)):
+        b=rows[j]
+        if not same(a,b):return None
+        dt=minutes(b,a)
+        if h<=dt<=h+3:return j
+        if dt>h+3:return None
+    return None
+
+def backtest(rows):
+    # Fixed rules, all rising edges, no hindsight-selected entry. Directional outcomes
+    # use signal time; option outcomes use next sampled ask and same-contract later bid.
+    result=[]
+    for name in NAMES:
+        direction=1 if name in "ABC" else -1
+        for h in HORIZONS:
+            valid=hits=miss=missing=0
+            moves=[]; pnls=[]; multiples=[]; noquote=0
+            for i,a in enumerate(rows):
+                if not a.get("signals",{}).get(name):continue
+                if i and same(a,rows[i-1]) and minutes(a,rows[i-1])<=8 and rows[i-1].get("signals",{}).get(name):continue
+                j=next_sample(rows,i,h)
+                if j is None:
+                    missing+=1;continue
+                move=direction*(rows[j]["fut"]-a["fut"]);moves.append(move)
+                valid+=1;hits+=move>=200;miss+=move<200
+                e=next_sample(rows,i,5)
+                x=next_sample(rows,e,h) if e is not None else None
+                key=a.get("wings",{}).get(("C" if direction==1 else "P")+"15",{}).get("contract")
+                entry=rows[e].get("quotes",{}).get(key) if e is not None else None
+                exitq=rows[x].get("quotes",{}).get(key) if x is not None else None
+                if not entry or not exitq or entry["ask"]<=0:
+                    noquote+=1;continue
+                pnl=(exitq["bid"]-entry["ask"])*50-COST
+                pnls.append(pnl);multiples.append(exitq["bid"]/entry["ask"])
+            equity=peak=drawdown=0;streak=maxstreak=0
+            for pnl in pnls:
+                equity+=pnl;peak=max(peak,equity);drawdown=max(drawdown,peak-equity)
+                streak=streak+1 if pnl<0 else 0;maxstreak=max(maxstreak,streak)
+            result.append(dict(signal=name,minutes=h,valid=valid,hits=hits,miss=miss,
+              missing_future=missing,hit_rate=hits/valid if valid else None,
+              avg_directional_points=sum(moves)/valid if valid else None,
+              option_n=len(pnls),missing_option_quote=noquote,option_net_twd=sum(pnls) if pnls else None,
+              option_avg_twd=sum(pnls)/len(pnls) if pnls else None,
+              option_win_rate=sum(p>0 for p in pnls)/len(pnls) if pnls else None,
+              max_drawdown_twd=drawdown if pnls else None,max_loss_streak=maxstreak if pnls else None,
+              x10=sum(m>=10 for m in multiples),x20=sum(m>=20 for m in multiples),x50=sum(m>=50 for m in multiples)))
+    return result
+
+def export(s):
+    rows=s["rows"]
+    result=backtest(rows)
+    (DATA/"backtest.json").write_text(json.dumps({"cost_twd":COST,"rows":len(rows),"results":result,
+       "limitations":"Snapshot-only, no intrainterval stop/zero-fill, overlapping trades; missing quotes excluded and counted; no validated profitability."},ensure_ascii=False,indent=2),encoding="utf-8")
+    with (DATA/"backtest.csv").open("w",encoding="utf-8-sig",newline="") as f:
+        w=csv.DictWriter(f,fieldnames=list(result[0]));w.writeheader();w.writerows(result)
+    fields=["ts","session_id","expiry","fut_id","fut","low","high","forward","call_act","put_act","ratio"]
+    wingcols=[side+str(round(t*100)) for side in ("C","P") for t in TARGETS]
+    with (DATA/"snapshots.csv").open("w",encoding="utf-8-sig",newline="") as f:
+        w=csv.DictWriter(f,fieldnames=fields+wingcols+["RR15","signals"]);w.writeheader()
+        for a in rows:
+            line={k:a.get(k) for k in fields}
+            line.update({k:a.get("wings",{}).get(k,{}).get("iv") for k in wingcols})
+            c,p=iv(a,"C"),iv(a,"P")
+            line["RR15"]=c-p if None not in (c,p) else None
+            line["signals"]=",".join(k for k,v in a.get("signals",{}).items() if v)
+            w.writerow(line)
+
+def format_iv(x):
+    return f"{100*x:.1f}%" if number(x) else "缺值"
+
+def message(row,prior,active,new,now):
+    lines=[f"TXO IV V4｜{now:%m/%d %H:%M} 台灣",f"行情時間 {row['ts'][11:19]}｜{row['session_id']}｜到期 {row['expiry'][:10]}",
+           f"台指期 {row['fut']:,.0f}｜合成遠期 {row['forward']:,.0f}" if number(row.get("forward")) else f"台指期 {row['fut']:,.0f}｜合成遠期缺值"]
+    for d in (10,15,25):
+        c,p=(row.get("wings",{}).get(s+str(d),{}).get("iv") for s in ("C","P"))
+        lines.append(f"{d}Δ C {format_iv(c)} / P {format_iv(p)}"+(f"｜RR {100*(c-p):+.1f}pp" if None not in (c,p) else ""))
+    for h in HORIZONS:
+        matches=[p for p in prior if same(row,p) and abs(minutes(row,p)-h)<=2]
+        if matches:
+            p=min(matches,key=lambda x:abs(minutes(row,x)-h))
+            vals=[iv(row,s)-iv(p,s) if None not in (iv(row,s),iv(p,s)) else None for s in ("C","P")]
+            lines.append(f"{h}分 15Δ C/P變化："+"/".join(f"{v*100:+.1f}pp" if v is not None else "缺值" for v in vals))
+    ratio=row.get("ratio")
+    lines.append(f"C/P同履約價成交口數增量比 {ratio:.2f}" if number(ratio) else "C/P成交增量缺值／零分母")
+    lines.append("新訊號："+("、".join(k+" "+NAMES[k] for k in new) or "無"))
+    lines.append("目前成立："+("、".join(k+" "+NAMES[k] for k in active) or "無"))
+    lines.append("資料為行情快照，非連續5分K；成交口數非主動買賣。訊號未經多日驗證。")
+    return "\n".join(lines)
+
+def deliver(legacy,msg,dry):
+    print(msg)
+    if dry:return
+    try:legacy.send_telegram(msg)
+    except Exception as e:
+        # requests errors can contain a URL with the bot token; never print raw error.
+        raise RuntimeError("Telegram 發送失敗："+type(e).__name__) from None
+
+def self_test(legacy):
+    F,K,T,vol=36000,36500,.002,.5
+    price=legacy.black76_price(F,K,T,vol,True)
+    assert abs(legacy.implied_vol(price,F,K,T,True)-vol)<1e-6
+    now=legacy.now_taipei().replace(hour=10,minute=0,second=0,microsecond=0)
+    assert fresh(stamp(now.strftime("%Y%m%d"),"100000",now),now)
+    assert not fresh(stamp(now.strftime("%Y%m%d"),"090000",now),now)
+    def row(i,fut,low,high,c,p,ca,pa):
+        return dict(ts=(now+timedelta(minutes=i*5)).isoformat(),session_id="test/day",expiry="test",fut_id="TX",
+          fut=fut,low=low,high=high,wings={"C15":{"iv":c},"P15":{"iv":p}},call_act=ca,put_act=pa,ratio=ca/pa)
+    rows=[row(0,35000,34900,35100,.8,.9,10,30),row(1,34900,34890,35100,.7,.8,12,25),
+          row(2,34890,34880,35100,.65,.75,15,20),row(3,35000,34870,35100,.6,.7,30,15)]
+    assert signals(rows)["A"] and signals(rows)["B"]
+    mirrored=[]
+    for a in rows:
+        b=dict(a,fut=72000-a["fut"],low=72000-a["high"],high=72000-a["low"],call_act=a["put_act"],put_act=a["call_act"],ratio=1/a["ratio"],
+               wings={"C15":a["wings"]["P15"],"P15":a["wings"]["C15"]})
+        mirrored.append(b)
+    assert signals(mirrored)["D"] and signals(mirrored)["E"]
+    assert volume_delta({"vols":{"C35000":12,"C35100":12,"C35200":12,"P35000":15,"P35100":15,"P35200":15}},
+       {"fut":35100,"vols":{s+str(k):10 for s in ("C","P") for k in (35000,35100,35200)}})==(6,15)
+    rows[-1]["signals"]={"A":True}
+    assert backtest(rows)[0]["missing_future"]==1
+    print("V4 self-test PASS: IV, quote time, symmetric signals, matched volume, missing future")
+    return 0
+
+def run(legacy):
+    if "--self-test" in sys.argv:return self_test(legacy)
+    now=legacy.now_taipei()
+    dry=os.getenv("DRY_RUN")=="1";force=os.getenv("FORCE_SEND")=="1"
+    if force and os.getenv("TELEGRAM_TEST_ONLY")=="1":
+        deliver(legacy,"TXO IV V4 Telegram 測試成功（不依賴行情）",dry);return 0
+    session=legacy.session_of(now)
+    if not session:
+        if force:deliver(legacy,"TXO IV V4 測試：目前非監控時段，無即時訊號。",dry)
+        return 0
+    s=load();sid=session_id(now,session)
+    try:
+        d=legacy.fetch_live()
+        now=legacy.now_taipei()
+        qt=stamp(d.get("quote_date"),d.get("quote_time"),now)
+        if not fresh(qt,now) or not d.get("fut_id"):raise ValueError("stale/missing exchange timestamp or contract")
+        if legacy.session_of(now)!=session or session_id(now,session)!=sid:raise ValueError("session changed")
+        expiry=d["expiry"];T=(expiry-qt).total_seconds()/(365*86400)
+        if T<=0:raise ValueError("expired")
+        wings,quotes,vols,forward=wing_iv(d["chain"],d["fut_last"],T,legacy,now,qt)
+        if not number(forward):raise ValueError("unusable option parity / timestamp")
+    except Exception as e:
+        s["fail"]=s.get("fail",0)+1;save(s)
+        print("V4 即時資料不可用，停止訊號："+type(e).__name__)
+        if force or s["fail"] in (1,3):
+            deliver(legacy,f"TXO IV V4 資料品質警報：即時行情不可驗證，暫停判讀（連續 {s['fail']} 次）。Telegram 可運作不代表行情正常。",dry)
+        return 1
+    s["fail"]=0
+    row=dict(ts=qt.isoformat(),session_id=sid,expiry=expiry.isoformat(),fut_id=d["fut_id"],
+         fut=d["fut_last"],low=d.get("fut_low"),high=d.get("fut_high"),forward=forward,
+         wings=wings,quotes=quotes,vols=vols,call_act=None,put_act=None,ratio=None)
+    rows=s["rows"]
+    if rows and datetime.fromisoformat(row["ts"])<=datetime.fromisoformat(rows[-1]["ts"]):
+        print("重複或倒序行情，不新增訊號")
+        if force:deliver(legacy,"TXO IV V4：重複行情時間，本次無新訊號。",dry)
+        return 0
+    prev=rows[-1] if rows and same(row,rows[-1]) else None
+    if prev and (3 if session=="day" else 10)<=minutes(row,prev)<=(8 if session=="day" else 20):
+        ca,pa=volume_delta(row,prev);row.update(call_act=ca,put_act=pa,ratio=ca/pa if ca is not None and pa else None)
+    prior=[p for p in rows[-120:] if same(row,p)]
+    row["signals"]=signals(prior+[row]) if session=="day" else {k:False for k in NAMES}
+    active=[k for k,v in row["signals"].items() if v]
+    old=prev.get("signals",{}) if prev and minutes(row,prev)<=8 else {}
+    new=[k for k in active if not old.get(k)]
+    ended=[k for k,v in old.items() if v and not row["signals"].get(k)]
+    extra=[]
+    if prev and (3<=minutes(row,prev)<= (8 if session=="day" else 20)):
+        delta=row["fut"]-prev["fut"]
+        if abs(delta)>=(300 if session=="day" else 400):extra.append(f"期貨急動 {delta:+.0f}點")
+        for side in ("C","P"):
+            a,b=iv(row,side),iv(prev,side)
+            if None not in (a,b) and abs(a-b)>=(.05 if session=="day" else .08):extra.append(f"{side}15 IV {100*(a-b):+.1f}pp")
+    s["rows"]=(rows+[row])[-MAX_ROWS:]
+    save(s);export(s)
+    msg=message(row,prior,active,new,now)
+    if ended:msg+="\n不再成立："+",".join(ended)+"（非自動停損）"
+    if extra:msg+="\n異動："+"；".join(extra)
+    summary=session=="day" and any(abs(now.hour*60+now.minute-int(t[:2])*60-int(t[3:]))<=4 for t in legacy.SUMMARY_TIMES)
+    if force or new or ended or extra or summary:deliver(legacy,msg,dry)
+    else:print(msg)
+    return 0

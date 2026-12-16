@@ -292,7 +292,9 @@ def fetch_live():
             continue
         parsed.append({
             "is_call": is_call, "strike": strike, "expiry": exp, "price": price,
-            "volume": fnum(q.get("CTotalVolume")) or 0.0, "name": name, "sid": sid,
+            "volume": fnum(q.get("CTotalVolume")), "name": name, "sid": sid,
+            "bid": fnum(q.get("CBidPrice1")), "ask": fnum(q.get("CAskPrice1")),
+            "quote_time": str(q.get("CTime") or ""), "quote_date": str(q.get("CDate") or ""),
         })
     if not parsed:
         raise RuntimeError("選擇權報價解析失敗（欄位格式可能已變更）")
@@ -313,8 +315,8 @@ def fetch_live():
     put_iv = implied_vol(put["price"], F, atm, T, False)
     # 成交活動：價平 ±1000 點內累計成交量（之後用增量近似筆數活動）
     near = [p for p in chain if abs(p["strike"] - F) <= 1000]
-    call_vol_cum = sum(p["volume"] for p in near if p["is_call"])
-    put_vol_cum = sum(p["volume"] for p in near if not p["is_call"])
+    call_vol_cum = sum(p["volume"] or 0 for p in near if p["is_call"])
+    put_vol_cum = sum(p["volume"] or 0 for p in near if not p["is_call"])
 
     return {
         "source": "期交所行情資訊網 (mis.taifex.com.tw)",
@@ -324,6 +326,8 @@ def fetch_live():
         "expiry": expiry, "atm": atm, "call_price": call["price"], "put_price": put["price"],
         "call_iv": call_iv, "put_iv": put_iv,
         "call_vol_cum": call_vol_cum, "put_vol_cum": put_vol_cum,
+        "chain": chain, "fut_id": str(fut.get("SymbolID") or ""),
+        "quote_date": str(fut.get("CDate") or ""), "quote_time": str(fut.get("CTime") or ""),
     }
 
 
@@ -591,4 +595,5 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from radar_v4 import run
+    sys.exit(run(sys.modules[__name__]))
