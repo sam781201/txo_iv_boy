@@ -19,6 +19,7 @@ NAMES = {"A":"底部背離", "B":"多方轉折", "C":"上漲加速",
 COST = 100.0  # TWD round trip, configurable assumption, includes estimated fees/tax only
 MAX_SPREAD = .35
 MAX_AGE = 180
+RELEASE = "V4.5"
 MAX_ROWS = 9000
 
 def number(v):
@@ -35,6 +36,21 @@ def stamp(date, clock, now):
     except ValueError:
         return None
 
+def exchange_stamp(date, clock, now, session):
+    """Allow only the night-session start-date convention after midnight.
+    Missing/invalid dates are never replaced by the job date.
+    """
+    raw = stamp(date, clock, now)
+    if raw is None:
+        return None, False
+    if (session == "night" and 1 <= now.weekday() <= 5
+            and now.hour < 5 and raw.date() == now.date()-timedelta(days=1)
+            and raw.hour < 5):
+        candidate = raw+timedelta(days=1)
+        if fresh(candidate, now):
+            return candidate, True
+    return raw, False
+
 def minutes(a,b):
     return (datetime.fromisoformat(a["ts"]) - datetime.fromisoformat(b["ts"])).total_seconds()/60
 
@@ -44,7 +60,7 @@ def fresh(t, now, max_age=MAX_AGE):
 def same(a,b):
     return all(a.get(k)==b.get(k) for k in ("session_id","expiry","fut_id"))
 
-def wing_iv(chain, F, T, legacy, now, exchange_time):
+def wing_iv(chain, F, T, legacy, now, exchange_time, session=None):
     quotes, vols, parity = {}, {}, []
     bad_spread = bad_time = bad_book = 0
     for p in chain:
@@ -61,7 +77,7 @@ def wing_iv(chain, F, T, legacy, now, exchange_time):
         if (a-b)/mid > MAX_SPREAD:
             bad_spread += 1
             continue
-        qt = stamp(p.get("quote_date") or exchange_time.strftime("%Y%m%d"),p.get("quote_time"),now)
+        qt, corrected = exchange_stamp(p.get("quote_date"),p.get("quote_time"),now,session)
         # A last-trade time is not necessarily a quote update time. Require recent reported time;
         # report that quote timestamps are only proxies when the source does not identify bid/ask time.
         if not fresh(qt, now) or abs((qt-exchange_time).total_seconds()) > MAX_AGE:
@@ -227,7 +243,7 @@ def export(s):
        "limitations":"Snapshot-only, no intrainterval stop/zero-fill, overlapping trades; missing quotes excluded and counted; no validated profitability."},ensure_ascii=False,indent=2),encoding="utf-8")
     with (DATA/"backtest.csv").open("w",encoding="utf-8-sig",newline="") as f:
         w=csv.DictWriter(f,fieldnames=list(result[0]));w.writeheader();w.writerows(result)
-    fields=["ts","session_id","expiry","fut_id","fut","low","high","forward","call_act","put_act","ratio"]
+    fields=["ts","session_id","expiry","fut_id","fut","low","high","forward","call_act","put_act","ratio","raw_quote_date","raw_quote_time","night_date_normalized"]
     wingcols=[side+str(round(t*100)) for side in ("C","P") for t in TARGETS]
     with (DATA/"snapshots.csv").open("w",encoding="utf-8-sig",newline="") as f:
         w=csv.DictWriter(f,fieldnames=fields+wingcols+[k+"_strike" for k in wingcols]+[k+"_actual_delta" for k in wingcols]+["RR15","signals"]);w.writeheader()
@@ -342,8 +358,10 @@ def wing_display(wing, side):
 
 
 def message(row,prior,active,new,now):
-    lines=[f"TXO IV V4.4｜{now:%m/%d %H:%M} 台灣",f"行情時間 {row['ts'][11:19]}｜{row['session_id']}｜到期 {row['expiry'][:10]}",
+    lines=[f"TXO IV {RELEASE}｜{now:%m/%d %H:%M} 台灣",f"行情時間 {row['ts'][11:19]}｜{row['session_id']}｜到期 {row['expiry'][:10]}",
            f"台指期 {row['fut']:,.0f}｜合成遠期 {row['forward']:,.0f}" if number(row.get("forward")) else f"台指期 {row['fut']:,.0f}｜合成遠期缺值"]
+    if row.get("night_date_normalized"):
+        lines.append("時間註記：夜盤原始日期按開盤日跨日換算，成交時間仍採來源欄位；非獨立驗證。")
     for d in (10,15,25):
         cw,pw=(row.get("wings",{}).get(s+str(d),{}) for s in ("C","P"))
         c,p=cw.get("iv"),pw.get("iv")
@@ -380,6 +398,15 @@ def self_test(legacy):
     now=legacy.now_taipei().replace(hour=10,minute=0,second=0,microsecond=0)
     assert fresh(stamp(now.strftime("%Y%m%d"),"100000",now),now)
     assert not fresh(stamp(now.strftime("%Y%m%d"),"090000",now),now)
+    night=now.replace(year=2026,month=12,day=17,hour=3,minute=39)
+    assert exchange_stamp("20261216","033855",night,"night")[1]
+    assert fresh(exchange_stamp("20261216","033850",night,"night")[0],night)
+    assert not fresh(exchange_stamp("20261216","033000",night,"night")[0],night)
+    assert not fresh(exchange_stamp("20261215","033850",night,"night")[0],night)
+    assert not fresh(exchange_stamp("20261216","233850",night,"night")[0],night)
+    assert not exchange_stamp("20261217","033850",night,"night")[1]
+    assert exchange_stamp("","033850",night,"night")[0] is None
+    assert not exchange_stamp("20261216","033850",night,"day")[1]
     example=now.replace(year=2026,month=12,day=16)
     assert legacy.parse_native_option("TXO36500L6",example)[2].day==16
     assert legacy.parse_native_option("TXX36500X6",example)[2].day==18
@@ -430,23 +457,30 @@ def run(legacy):
     try:
         d=legacy.fetch_live()
         now=legacy.now_taipei()
-        qt=stamp(d.get("quote_date"),d.get("quote_time"),now)
-        if not fresh(qt,now) or not d.get("fut_id"):raise ValueError("stale/missing exchange timestamp or contract")
+        raw_date,raw_clock=d.get("quote_date"),d.get("quote_time")
+        qt,corrected=exchange_stamp(raw_date,raw_clock,now,session)
+        age=(now-qt).total_seconds() if qt is not None else None
+        print(f"Futures clock: contract={d.get('fut_id')!r}, raw_date={raw_date!r}, raw_time={raw_clock!r}, now={now.isoformat()}, normalized={qt}, age_sec={age}, night_date_adjusted={corrected}")
+        if not d.get("fut_id"):raise ValueError("期貨契約代碼缺失")
+        if qt is None:raise ValueError(f"期貨行情時間缺失或無法解析（來源 {raw_date!r} {raw_clock!r}）")
+        if not fresh(qt,now):raise ValueError(f"期貨報價時間不合格（來源 {raw_date} {raw_clock}，換算差 {age:.0f} 秒，允許 -10～180 秒）")
         if legacy.session_of(now)!=session or session_id(now,session)!=sid:raise ValueError("session changed")
         expiry=d["expiry"];T=(expiry-qt).total_seconds()/(365*86400)
         if T<=0:raise ValueError("expired")
-        wings,quotes,vols,forward=wing_iv(d["chain"],d["fut_last"],T,legacy,now,qt)
+        wings,quotes,vols,forward=wing_iv(d["chain"],d["fut_last"],T,legacy,now,qt,session)
         if not number(forward):raise ValueError("unusable option parity / timestamp")
     except Exception as e:
         s["fail"]=s.get("fail",0)+1;save(s)
         print("V4 即時資料不可用，停止訊號："+type(e).__name__+(" "+str(e) if isinstance(e,(ValueError,RuntimeError)) else ""))
         if force or s["fail"] in (1,3):
             detail = str(e) if isinstance(e,(RuntimeError,ValueError)) else type(e).__name__
-            deliver(legacy,f"TXO IV V4.2 資料品質警報：{detail}。暫停判讀（連續 {s['fail']} 次）。",dry)
+            deliver(legacy,f"TXO IV {RELEASE} 資料品質警報｜{now:%m/%d %H:%M:%S} 台灣\n{detail}。暫停判讀（連續 {s['fail']} 次）。",dry)
         return 1
+    recovered=s.get("fail",0)>0
     s["fail"]=0
     row=dict(ts=qt.isoformat(),session_id=sid,expiry=expiry.isoformat(),fut_id=d["fut_id"],
          fut=d["fut_last"],low=d.get("fut_low"),high=d.get("fut_high"),forward=forward,
+         raw_quote_date=raw_date,raw_quote_time=raw_clock,night_date_normalized=corrected,
          wings=wings,quotes=quotes,vols=vols,call_act=None,put_act=None,ratio=None)
     rows=s["rows"]
     if rows and datetime.fromisoformat(row["ts"])<=datetime.fromisoformat(rows[-1]["ts"]):
@@ -475,6 +509,7 @@ def run(legacy):
     if ended:msg+="\n不再成立："+",".join(ended)+"（非自動停損）"
     if extra:msg+="\n異動："+"；".join(extra)
     summary=session=="day" and any(abs(now.hour*60+now.minute-int(t[:2])*60-int(t[3:]))<=4 for t in legacy.SUMMARY_TIMES)
-    if force or new or ended or extra or summary:deliver(legacy,msg,dry)
+    if recovered:msg="✅ 即時行情恢復（本次已通過品質檢查）\n"+msg
+    if force or recovered or new or ended or extra or summary:deliver(legacy,msg,dry)
     else:print(msg)
     return 0
