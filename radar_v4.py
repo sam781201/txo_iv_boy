@@ -8,6 +8,7 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import median
+import radar_v5 as v5
 
 VERSION = 4
 DATA = Path("v4_data")
@@ -19,7 +20,7 @@ NAMES = {"A":"底部背離", "B":"多方轉折", "C":"上漲加速",
 COST = 100.0  # TWD round trip, configurable assumption, includes estimated fees/tax only
 MAX_SPREAD = .35
 MAX_AGE = 180
-RELEASE = "V4.6"
+RELEASE = "V5.0"
 PARITY_BAND = 1000
 MAX_PARITY_PAIRS = 7
 MAX_ROWS = 9000
@@ -483,12 +484,14 @@ def run(legacy):
     now=legacy.now_taipei()
     dry=os.getenv("DRY_RUN")=="1";force=os.getenv("FORCE_SEND")=="1"
     if force and os.getenv("TELEGRAM_TEST_ONLY")=="1":
-        deliver(legacy,"TXO IV V4 Telegram 測試成功（不依賴行情）",dry);return 0
+        deliver(legacy,f"TXO IV {RELEASE} Telegram 測試成功（不依賴行情）",dry);return 0
     session=legacy.session_of(now)
     if not session:
-        if force:deliver(legacy,"TXO IV V4 測試：目前非監控時段，無即時訊號。",dry)
+        if force:deliver(legacy,f"TXO IV {RELEASE}：目前非監控時段，無即時訊號。",dry)
         return 0
     s=load();sid=session_id(now,session)
+    market=s.setdefault("market_rows",[])
+    # First validate FUTURES independently. Unusable futures suspend all market analysis.
     try:
         d=legacy.fetch_live()
         now=legacy.now_taipei()
@@ -496,55 +499,126 @@ def run(legacy):
         qt,corrected=exchange_stamp(raw_date,raw_clock,now,session)
         age=(now-qt).total_seconds() if qt is not None else None
         print(f"Futures clock: contract={d.get('fut_id')!r}, raw_date={raw_date!r}, raw_time={raw_clock!r}, now={now.isoformat()}, normalized={qt}, age_sec={age}, night_date_adjusted={corrected}")
-        if not d.get("fut_id"):raise ValueError("期貨契約代碼缺失")
+        month=v5.contract_month(d.get("fut_id"),now.year)
+        if not month or not v5.positive(d.get("fut_last")):raise ValueError("期貨契約或價格無效")
         if qt is None:raise ValueError(f"期貨行情時間缺失或無法解析（來源 {raw_date!r} {raw_clock!r}）")
-        if not fresh(qt,now):raise ValueError(f"期貨報價時間不合格（來源 {raw_date} {raw_clock}，換算差 {age:.0f} 秒，允許 -10～180 秒）")
-        if legacy.session_of(now)!=session or session_id(now,session)!=sid:raise ValueError("session changed")
+        if not fresh(qt,now):raise ValueError(f"期貨報價時間不合格（來源 {raw_date} {raw_clock}，時間差 {age:.0f} 秒，允許 -10～180 秒）")
+        if legacy.session_of(now)!=session or session_id(now,session)!=sid:raise ValueError("交易時段已切換")
+        if legacy.session_of(qt)!=session or session_id(qt,session)!=sid:raise ValueError("期貨來源時間不屬於目前交易時段")
+    except Exception as e:
+        s["futures_fail"]=s.get("futures_fail",0)+1;save(s)
+        detail=str(e) if isinstance(e,(ValueError,RuntimeError)) else type(e).__name__
+        print("V5 期貨即時資料不可用，暫停全部訊號："+detail)
+        if force or s["futures_fail"] in (1,3):
+            deliver(legacy,f"TXO IV {RELEASE} 資料品質警報｜{now:%m/%d %H:%M:%S} 台灣\n{detail}。暫停全部判讀（連續 {s['futures_fail']} 次）。",dry)
+        return 1
+    futures_recovered=s.get("futures_fail",0)>0
+    s["futures_fail"]=0
+    if market and qt<=datetime.fromisoformat(market[-1]["ts"]):
+        print("V5 重複或倒序行情，不新增訊號")
+        if force:deliver(legacy,f"TXO IV {RELEASE}：重複或倒序行情時間，無新訊號。",dry)
+        return 0
+    rows=s["rows"]
+    expiry=None;wings={};quotes={};vols={};forward=None;option_error=None
+    # The legacy quality gate remains strict and is now isolated from futures.
+    try:
+        if d.get("option_error"):raise ValueError(d["option_error"])
         expiry=d["expiry"];T=(expiry-qt).total_seconds()/(365*86400)
-        if T<=0:raise ValueError("expired")
+        if T<=0:raise ValueError("選擇權已到期")
         wings,quotes,vols,forward=wing_iv(d["chain"],d["fut_last"],T,legacy,now,qt,session)
         if not number(forward):raise ValueError("選擇權推估遠期無效")
     except Exception as e:
-        s["fail"]=s.get("fail",0)+1;save(s)
-        print("V4 即時資料不可用，停止訊號："+type(e).__name__+(" "+str(e) if isinstance(e,(ValueError,RuntimeError)) else ""))
-        if force or s["fail"] in (1,3):
-            detail = str(e) if isinstance(e,(RuntimeError,ValueError)) else type(e).__name__
-            deliver(legacy,f"TXO IV {RELEASE} 資料品質警報｜{now:%m/%d %H:%M:%S} 台灣\n{detail}。暫停判讀（連續 {s['fail']} 次）。",dry)
-        return 1
-    recovered=s.get("fail",0)>0
-    s["fail"]=0
-    row=dict(ts=qt.isoformat(),session_id=sid,expiry=expiry.isoformat(),fut_id=d["fut_id"],
-         fut=d["fut_last"],low=d.get("fut_low"),high=d.get("fut_high"),forward=forward,
-         raw_quote_date=raw_date,raw_quote_time=raw_clock,night_date_normalized=corrected,
-         wings=wings,quotes=quotes,vols=vols,call_act=None,put_act=None,ratio=None)
-    rows=s["rows"]
-    if rows and datetime.fromisoformat(row["ts"])<=datetime.fromisoformat(rows[-1]["ts"]):
-        print("重複或倒序行情，不新增訊號")
-        if force:deliver(legacy,"TXO IV V4：重複行情時間，本次無新訊號。",dry)
-        return 0
-    prev=rows[-1] if rows and same(row,rows[-1]) else None
-    if prev and (3 if session=="day" else 10)<=minutes(row,prev)<=(8 if session=="day" else 20):
-        ca,pa=volume_delta(row,prev);row.update(call_act=ca,put_act=pa,ratio=ca/pa if ca is not None and pa else None)
-    prior=[p for p in rows[-120:] if same(row,p)]
-    row["signals"]=signals(prior+[row]) if session=="day" else {k:False for k in NAMES}
-    active=[k for k,v in row["signals"].items() if v]
-    old=prev.get("signals",{}) if prev and minutes(row,prev)<=8 else {}
-    new=[k for k in active if not old.get(k)]
-    ended=[k for k,v in old.items() if v and not row["signals"].get(k)]
-    extra=[]
-    if prev and (3<=minutes(row,prev)<= (8 if session=="day" else 20)):
-        delta=row["fut"]-prev["fut"]
+        option_error=str(e) if isinstance(e,(RuntimeError,ValueError)) else type(e).__name__
+        print("V5 IV資料不可用，僅保留期貨價格分析："+option_error)
+        expiry=None;wings={};quotes={};vols={};forward=None
+    old_option_fail=s.get("option_fail",0)
+    if option_error:s["option_fail"]=old_option_fail+1
+    else:s["option_fail"]=0
+    option_recovered=old_option_fail>0 and option_error is None
+    active=[];new=[];ended=[];extra=[];ratio=None;prior=[];row=None;record_legacy=False
+    if option_error is None:
+        row=dict(ts=qt.isoformat(),session_id=sid,expiry=expiry.isoformat(),fut_id=d["fut_id"],
+             fut=d["fut_last"],low=d.get("fut_low"),high=d.get("fut_high"),forward=forward,
+             raw_quote_date=raw_date,raw_quote_time=raw_clock,night_date_normalized=corrected,
+             wings=wings,quotes=quotes,vols=vols,call_act=None,put_act=None,ratio=None)
+        record_legacy=not rows or (qt>datetime.fromisoformat(rows[-1]["ts"]) and
+            (os.getenv("V5_OPENING_WATCH")!="1" or not same(row,rows[-1]) or minutes(row,rows[-1])>=4.5))
+        if record_legacy:
+            prev=rows[-1] if rows and same(row,rows[-1]) else None
+            # Do not bridge a known failed IV sample. Old V4 state remains readable.
+            if market and market[-1].get("option_error"):prev=None
+            if prev and (3 if session=="day" else 10)<=minutes(row,prev)<=(8 if session=="day" else 20):
+                ca,pa=volume_delta(row,prev);row.update(call_act=ca,put_act=pa,ratio=ca/pa if ca is not None and pa else None)
+            ratio=row.get("ratio")
+            prior=[p for p in rows[-120:] if same(row,p)]
+            row["signals"]=signals(prior+[row]) if session=="day" and prev else {k:False for k in NAMES}
+            active=[k for k,v in row["signals"].items() if v]
+            old=prev.get("signals",{}) if prev and minutes(row,prev)<=8 else {}
+            new=[k for k in active if not old.get(k)]
+            ended=[k for k,v in old.items() if v and not row["signals"].get(k)]
+            if prev and 3<=minutes(row,prev)<=(8 if session=="day" else 20):
+                for side in ("C","P"):
+                    a,b=iv(row,side),iv(prev,side)
+                    if None not in (a,b) and abs(a-b)>=(.05 if session=="day" else .08):extra.append(f"{side}15 IV {100*(a-b):+.1f}pp")
+            s["rows"]=(rows+[row])[-MAX_ROWS:]
+        # Intermediate one-minute observations still contribute IV to V5, not duplicate V4 events.
+    # V5 price observations continue even when the IV quality gate fails.
+    m=dict(ts=qt.isoformat(),session_id=sid,fut_id=d["fut_id"],fut_month=month,
+           fut=d["fut_last"],open=d.get("fut_open"),ref=d.get("fut_ref"),
+           high=d.get("fut_high"),low=d.get("fut_low"),fut_volume=d.get("fut_volume"),
+           expiry=expiry.isoformat() if expiry else None,call15=iv(row,"C") if row else None,
+           put15=iv(row,"P") if row else None,ratio=ratio,option_error=option_error,
+           night_close=None,night_source=None)
+    # Source opening price must be positive and consistent with observed cumulative extremes.
+    if not v5.positive(m["open"]) or (v5.positive(m["low"]) and m["open"]<m["low"]) or (v5.positive(m["high"]) and m["open"]>m["high"]):
+        m["open"]=None
+    print(f"V5 futures source fields: month={month}, open={m['open']}, ref={m['ref']}, high={m['high']}, low={m['low']}, volume={m['fut_volume']}")
+    if session=="day":
+        key=now.date().isoformat()+"/"+month
+        cache=s.setdefault("night_reference",{})
+        saved=cache.get(key,{})
+        if not v5.positive(saved.get("price")) and (not saved.get("attempt") or (now-datetime.fromisoformat(saved["attempt"])).total_seconds()>=900):
+            # The endpoint provides latest daily data, never assume it is today's night report.
+            try:price=legacy.fetch_night_close(now.date().isoformat(),month)
+            except Exception as exc:
+                print("V5 night reference error:",type(exc).__name__);price=None
+            saved={"attempt":now.isoformat(),"price":price}
+            cache.clear();cache[key]=saved
+        if v5.positive(saved.get("price")):
+            m.update(night_close=saved["price"],night_source="official")
+        else:
+            fallback=v5.approximate_night_close(market,m)
+            if fallback:m.update(night_close=fallback["price"],night_source=fallback["source"])
+    m["radar"]=v5.assess(m,market)
+    m["event"]=v5.event(m,market)
+    previous=next((q for q in reversed(market) if v5.same_market(m,q)),None)
+    if previous and 0<v5.elapsed(m,previous)<=(8 if session=="day" else 20):
+        delta=m["fut"]-previous["fut"]
         if abs(delta)>=(300 if session=="day" else 400):extra.append(f"期貨急動 {delta:+.0f}點")
-        for side in ("C","P"):
-            a,b=iv(row,side),iv(prev,side)
-            if None not in (a,b) and abs(a-b)>=(.05 if session=="day" else .08):extra.append(f"{side}15 IV {100*(a-b):+.1f}pp")
-    s["rows"]=(rows+[row])[-MAX_ROWS:]
-    save(s);export(s)
-    msg=message(row,prior,active,new,now)
-    if ended:msg+="\n不再成立："+",".join(ended)+"（非自動停損）"
+    downgrade=bool(previous and previous.get("radar",{}).get("level",0)>0 and
+                   m["radar"]["level"]<previous["radar"]["level"])
+    s["market_rows"]=(market+[m])[-MAX_ROWS:]
+    save(s);export(s);v5.export(s["market_rows"],DATA)
+    title=f"TXO IV {RELEASE}｜{now:%m/%d %H:%M} 台灣\n行情時間 {m['ts'][11:19]}｜{sid}｜{month}"
+    msg=title+"\n"+v5.render(m)
+    if option_error:
+        msg+=f"\n⚠️ IV暫停：{option_error}（連續{s['option_fail']}次；僅期貨價格判讀）"
+    elif row and record_legacy:
+        # Preserve detailed V4 report without repeating the headline.
+        msg+="\n\n【原有IV與A～F分析】\n"+"\n".join(message(row,prior,active,new,now).splitlines()[2:])
+    elif row:
+        msg+="\n\n【IV快照；原A～F每約5分鐘評估】"
+        for delta in (10,15,25):
+            msg+=f"\n{delta}Δ｜"+ "／".join(wing_display(wings.get(side+str(delta),{}),side) for side in ("C","P"))
+    if downgrade:msg+="\n預警降級：原條件不再完整成立／資料不足，非自動停損。"
+    if ended:msg+="\n原A～F不再成立："+",".join(ended)+"（非自動停損）"
     if extra:msg+="\n異動："+"；".join(extra)
+    if futures_recovered:msg="✅ 期貨行情恢復\n"+msg
+    if option_recovered:msg="✅ IV資料品質恢復\n"+msg
     summary=session=="day" and any(abs(now.hour*60+now.minute-int(t[:2])*60-int(t[3:]))<=4 for t in legacy.SUMMARY_TIMES)
-    if recovered:msg="✅ 即時行情恢復（本次已通過品質檢查）\n"+msg
-    if force or recovered or new or ended or extra or summary:deliver(legacy,msg,dry)
+    # First actual day sample and stage changes notify, even when IV unavailable.
+    notify_quality=bool(option_error and s["option_fail"] in (1,3))
+    if force or futures_recovered or option_recovered or notify_quality or m["event"] or downgrade or (session=="day" and previous is None) or new or ended or extra or summary:
+        deliver(legacy,msg,dry)
     else:print(msg)
     return 0

@@ -1,16 +1,17 @@
-name: 台指選擇權 IV V4 -> Telegram
+name: 台指選擇權 IV V5 -> Telegram
 
 on:
   push:
     branches: [main]
-    paths: ["main.py", "radar_v4.py", ".github/workflows/txo-iv.yml"]
+    paths: ["main.py", "radar_v4.py", "radar_v5.py", "opening_watch.py", "test_radar_v5.py", ".github/workflows/txo-iv.yml"]
   schedule:
-    # GitHub cron 使用 UTC。台灣時間 = UTC+8。
-    # 週一至週五台灣時間 08:45-13:35 每 5 分鐘執行一次 (UTC 00:45-05:35)。
-    # 程式只在觸發 A/B/C 訊號或摘要時間 (08:50/09:30/10:30/11:30/12:30/13:20) 才傳 Telegram，
-    # 其餘執行只更新狀態檔，用來累積 5 分鐘區間歷史。
-    # 注意：GitHub cron 可能延遲數分鐘，尖峰時段甚至更久，不保證準時。
-    - cron: "*/5 0-5 * * 1-5"
+    # Taipei 08:35 (primary) and 08:45 (fallback) start a single-runner watch.
+    # Poll about once/minute 08:45–09:15 if Actions starts in time.
+    # Later scheduled runs resume ordinary 5-minute snapshots.
+    - cron: "35 0 * * 1-5"
+    - cron: "45 0 * * 1-5"
+    - cron: "20-55/5 1 * * 1-5"
+    - cron: "*/5 2-5 * * 1-5"
     # 夜盤特別狀況監控（不跑 A/B/C，門檻較高）：台灣時間交易日 15:00-隔日 05:00，
     # 每 15 分鐘一次以節省 Actions 分鐘數。UTC 07:00-20:45 週一至週五
     # = 台灣 15:00-04:45；UTC 21:00 = 台灣隔日 05:00（週五夜盤到週六 05:00）。
@@ -44,13 +45,14 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: python -m py_compile main.py radar_v4.py
+      - run: python -m py_compile main.py radar_v4.py radar_v5.py opening_watch.py test_radar_v5.py
       - run: python main.py --self-test
+      - run: python -m unittest -v
   analyze:
     # Exact one-time deployment test; ordinary pushes remain CI-only.
-    if: github.event_name != 'push' || (github.event_name == 'push' && github.event.head_commit.message == 'V4.4 one-time Telegram report test' && github.run_attempt == 1)
+    if: github.event_name != 'push' || (github.event_name == 'push' && github.event.head_commit.message == 'V5.0 deploy reversal radar and opening watch' && github.run_attempt == 1)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
 
@@ -71,16 +73,24 @@ jobs:
           restore-keys: |
             txo-iv-v4-
 
-      - name: V4 自我測試
-        run: python main.py --self-test
+      - name: V5 自我測試
+        run: |
+          python main.py --self-test
+          python -m unittest -v
 
       - name: 執行盤中 IV 分析
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_TEST_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.telegram_test_only && '1' || '0' }}
-          FORCE_SEND: ${{ (github.event_name == 'workflow_dispatch' && inputs.force_send || (github.event_name == 'push' && github.event.head_commit.message == 'V4.4 one-time Telegram report test' && github.run_attempt == 1)) && '1' || '0' }}
-        run: python main.py
+          FORCE_SEND: ${{ (github.event_name == 'workflow_dispatch' && inputs.force_send || (github.event_name == 'push' && github.event.head_commit.message == 'V5.0 deploy reversal radar and opening watch' && github.run_attempt == 1)) && '1' || '0' }}
+          OPENING_WATCH: ${{ github.event_name == 'schedule' && (github.event.schedule == '35 0 * * 1-5' || github.event.schedule == '45 0 * * 1-5') && '1' || '0' }}
+        run: |
+          if [ "$OPENING_WATCH" = "1" ]; then
+            python -u opening_watch.py
+          else
+            python -u main.py
+          fi
 
       - name: 保存狀態檔
         if: always()
@@ -93,10 +103,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: iv-v4-${{ github.run_id }}
+          name: iv-v5-${{ github.run_id }}
           path: |
             v4_data/snapshots.csv
             v4_data/backtest.csv
             v4_data/backtest.json
+            v4_data/v5_snapshots.csv
+            v4_data/v5_backtest.csv
+            v4_data/v5_backtest.json
           if-no-files-found: ignore
           retention-days: 30

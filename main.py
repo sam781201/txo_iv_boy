@@ -46,7 +46,7 @@ def session_of(now):
     """回傳 'day' / 'night' / None。夜盤：交易日 15:00-隔日 05:00（週五夜盤到週六 05:00）。"""
     mins = now.hour * 60 + now.minute
     wd = now.weekday()  # Mon=0
-    if wd <= 4 and 8 * 60 + 45 <= mins <= 13 * 60 + 35:
+    if wd <= 4 and 8 * 60 + 45 <= mins <= 13 * 60 + 45:
         return "day"
     if wd <= 4 and mins >= 15 * 60:
         return "night"
@@ -366,6 +366,24 @@ def fetch_live():
         raise RuntimeError("找不到台指期報價")
     F = fnum(fut["CLastPrice"])
 
+    base = {
+        "source": "期交所行情資訊網 (mis.taifex.com.tw)",
+        "data_time": f"{fut.get('CDate','')} {fut.get('CTime','')}".strip(),
+        "fut_last": F, "fut_low": fnum(fut.get("CLowPrice")), "fut_high": fnum(fut.get("CHighPrice")),
+        "fut_open": fnum(fut.get("COpenPrice")), "fut_ref": fnum(fut.get("CRefPrice")),
+        "fut_volume": fnum(fut.get("CTotalVolume")), "fut_id": str(fut.get("SymbolID") or ""),
+        "quote_date": str(fut.get("CDate") or ""), "quote_time": str(fut.get("CTime") or ""),
+    }
+    try:
+        base.update(fetch_option_data(s, market_type, F, now))
+    except Exception as exc:
+        # Futures and options fail independently; do not send a fake IV.
+        base["option_error"] = str(exc) if isinstance(exc,(ValueError,RuntimeError)) else type(exc).__name__
+        print("選擇權資料來源不可用：",base["option_error"])
+    return base
+
+
+def fetch_option_data(s, market_type, F, now):
     opt_list = fetch_option_chain(s, market_type, F, now)
 
     # 解析選擇權序列
@@ -427,16 +445,25 @@ def fetch_live():
     put_vol_cum = sum(p["volume"] or 0 for p in near if not p["is_call"])
 
     return {
-        "source": "期交所行情資訊網 (mis.taifex.com.tw)",
-        "data_time": f"{fut.get('CDate','')} {fut.get('CTime','')}".strip(),
-        "fut_last": F, "fut_low": fnum(fut.get("CLowPrice")),
-        "fut_high": fnum(fut.get("CHighPrice")), "fut_ref": fnum(fut.get("CRefPrice")),
         "expiry": expiry, "atm": atm, "call_price": call["price"], "put_price": put["price"],
         "call_iv": call_iv, "put_iv": put_iv,
         "call_vol_cum": call_vol_cum, "put_vol_cum": put_vol_cum,
-        "chain": chain, "fut_id": str(fut.get("SymbolID") or ""),
-        "quote_date": str(fut.get("CDate") or ""), "quote_time": str(fut.get("CTime") or ""),
+        "chain": chain,
     }
+
+
+def fetch_night_close(day, month):
+    """Published same-trade-date night close only; latest API may still be yesterday."""
+    from radar_v5 import official_night_close
+    try:
+        resp=requests.get(OPENAPI_FUT,headers={"User-Agent":"Mozilla/5.0"},timeout=6)
+        resp.raise_for_status()
+        price=official_night_close(resp.json(),day,month)
+        print(f"V5 night reference: trade_date={day}, month={month}, official={price}")
+        return price
+    except (requests.RequestException,ValueError,TypeError) as exc:
+        print("V5 night reference unavailable:",type(exc).__name__)
+        return None
 
 
 # ---------- OpenAPI 備援（前一交易日） ----------
