@@ -19,7 +19,9 @@ NAMES = {"A":"底部背離", "B":"多方轉折", "C":"上漲加速",
 COST = 100.0  # TWD round trip, configurable assumption, includes estimated fees/tax only
 MAX_SPREAD = .35
 MAX_AGE = 180
-RELEASE = "V4.5"
+RELEASE = "V4.6"
+PARITY_BAND = 1000
+MAX_PARITY_PAIRS = 7
 MAX_ROWS = 9000
 
 def number(v):
@@ -84,17 +86,27 @@ def wing_iv(chain, F, T, legacy, now, exchange_time, session=None):
             bad_time += 1
             continue
         quotes[key] = {"k":k,"side":side,"bid":b,"ask":a,"mid":mid}
-    for k in sorted({q["k"] for q in quotes.values()},key=lambda k:abs(k-F))[:7]:
-        c,p = quotes.get("C"+str(int(k))),quotes.get("P"+str(int(k)))
-        if c and p:
-            parity.append(k+c["mid"]-p["mid"])
+    # Find genuinely paired, fresh books first, then use up to seven nearest ATM pairs.
+    # Do not let single-sided strikes crowd paired strikes out, and never widen the time limit.
+    paired = sorted((q["k"] for q in quotes.values()
+                     if q["side"]=="C" and abs(q["k"]-F)<=PARITY_BAND
+                     and "P"+str(int(q["k"])) in quotes),key=lambda k:abs(k-F))
+    for k in paired[:MAX_PARITY_PAIRS]:
+        c,p = quotes["C"+str(int(k))],quotes["P"+str(int(k))]
+        parity.append(k+c["mid"]-p["mid"])
     # Same-expiry synthetic forward, r=0; suppress IV if no usable parity or dispersion is excessive.
-    print(f"IV quality: chain={len(chain)}, valid_books={len(quotes)}, no_book={bad_book}, wide_spread={bad_spread}, stale_time={bad_time}, parity_pairs={len(parity)}, dispersion={(max(parity)-min(parity)) if parity else None}")
-    if len(parity)<2 or max(parity)-min(parity)>max(100,F*.004):
-        return {}, {}, vols, None
+    dispersion = max(parity)-min(parity) if parity else None
+    print(f"IV quality: chain={len(chain)}, valid_books={len(quotes)}, no_book={bad_book}, wide_spread={bad_spread}, stale_time={bad_time}, eligible_pairs={len(paired)}, parity_pairs={len(parity)}, strikes={paired[:MAX_PARITY_PAIRS]}, dispersion={dispersion}")
+    summary = (f"期貨 {F:,.0f}；選擇權有效報價 {len(quotes)}/{len(chain)}，"
+               f"時間不合格 {bad_time}、價差過大 {bad_spread}、缺雙邊 {bad_book}；"
+               f"價平±{PARITY_BAND}點有效C/P配對 {len(paired)}組")
+    if len(parity)<2:
+        raise ValueError(f"選擇權有效配對不足（至少2組）。{summary}")
+    if dispersion>max(100,F*.004):
+        raise ValueError(f"選擇權平價推估離散過大（{dispersion:.1f}點）。{summary}")
     forward = median(parity)
     if abs(forward-F)>F*.03 or T<=0:
-        return {}, {}, vols, None
+        raise ValueError(f"選擇權推估遠期與期貨偏離過大，或契約已到期。{summary}")
     for key,q in quotes.items():
         iv=legacy.implied_vol(q["mid"],forward,q["k"],T,q["side"]=="C")
         if iv is None:
@@ -407,6 +419,29 @@ def self_test(legacy):
     assert not exchange_stamp("20261217","033850",night,"night")[1]
     assert exchange_stamp("","033850",night,"night")[0] is None
     assert not exchange_stamp("20261216","033850",night,"day")[1]
+    # Regression: seven closer single-sided quotes must not hide good pairs.
+    def book(k,call,clock="100000"):
+        mid=legacy.black76_price(F,k,T,vol,call)
+        return dict(strike=float(k),is_call=call,bid=mid*.99,ask=mid*1.01,
+                    volume=10,quote_date=now.strftime("%Y%m%d"),quote_time=clock)
+    singles=[book(F+j*50,True) for j in range(-3,4)]
+    matched=[book(k,side) for k in (F-200,F+200) for side in (True,False)]
+    _,_,_,synthetic=wing_iv(singles+matched,F,T,legacy,now,now,"day")
+    assert abs(synthetic-F)<.001
+    try:
+        wing_iv(singles+matched[:2]+[book(F+200,True),book(F+200,False,"095659")],
+                F,T,legacy,now,now,"day")
+    except ValueError as e:
+        assert "有效配對不足" in str(e) and "時間不合格 1" in str(e)
+    else:
+        raise AssertionError("stale quote must not enter parity")
+    try:
+        wing_iv(singles+[book(k,side) for k in (F+1050,F+1100) for side in (True,False)],
+                F,T,legacy,now,now,"day")
+    except ValueError as e:
+        assert "有效配對不足" in str(e)
+    else:
+        raise AssertionError("far pairs must not enter ATM parity")
     example=now.replace(year=2026,month=12,day=16)
     assert legacy.parse_native_option("TXO36500L6",example)[2].day==16
     assert legacy.parse_native_option("TXX36500X6",example)[2].day==18
@@ -468,7 +503,7 @@ def run(legacy):
         expiry=d["expiry"];T=(expiry-qt).total_seconds()/(365*86400)
         if T<=0:raise ValueError("expired")
         wings,quotes,vols,forward=wing_iv(d["chain"],d["fut_last"],T,legacy,now,qt,session)
-        if not number(forward):raise ValueError("unusable option parity / timestamp")
+        if not number(forward):raise ValueError("選擇權推估遠期無效")
     except Exception as e:
         s["fail"]=s.get("fail",0)+1;save(s)
         print("V4 即時資料不可用，停止訊號："+type(e).__name__+(" "+str(e) if isinstance(e,(ValueError,RuntimeError)) else ""))
