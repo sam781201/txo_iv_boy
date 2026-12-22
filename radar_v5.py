@@ -259,7 +259,7 @@ def pressure_lines(row):
         if p["short_rate_ppm"] is not None:
             lines.append(f"RR方向速度：近段 {p['short_rate_ppm']:+.2f} vs 前段 {p['prior_rate_ppm']:+.2f} pp/分"+("｜加速警示" if p["accelerating"] else "｜未達加速門檻"))
         else:lines.append("加速判斷：缺少獨立前段快照")
-    lines.append("IV是相對溢價代理，不是總C／總P籌碼、主動買賣差或OI；原始籌碼尚未接入。")
+    lines.append("IV是相對溢價代理，不是總C／總P籌碼、主動買賣差或OI；第三方籌碼在V5.2另列。")
     return lines
 
 def event(row,history):

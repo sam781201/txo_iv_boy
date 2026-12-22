@@ -1,0 +1,126 @@
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+from pathlib import Path
+import flow_v52 as f
+import radar_v4
+import main
+
+TZ=timezone(timedelta(hours=8))
+def clock(s):
+    return datetime.fromisoformat("2026-12-22T"+s+":00+08:00")
+def data(now,price=39000,cb=100,cs=100,pb=100,ps=100):
+    # Synthetic source schema based on the actual site JSON, not market data.
+    return dict(session="日盤",tdate="2026-12-22",expiry="2026-12-23",prefix="TX4",
+                updated=now.strftime("%H:%M:%S"),fut=price,oi_date="2026/12/21",
+                rows=[{"strike":float(k),"C":{"buy":cb,"sell":cs,"net":cb-cs,"cum":cb-cs+50,"oi":100},
+                       "P":{"buy":pb,"sell":ps,"net":pb-ps,"cum":pb-ps-30,"oi":80}}
+                      for k in range(38750,39250,50)])
+def record(t,**kwargs):
+    now=clock(t)
+    q=f.parse(data(now,**kwargs),now,"day","2026-12-22/day")
+    return {"at":now.isoformat(),"bucket":f.bucket(now,"day"),"snapshot":q,"error":None}
+
+class V52Tests(unittest.TestCase):
+    def test_net_totals_and_source_oi(self):
+        q=record("12:00",cb=100,cs=125,pb=115,ps=100)["snapshot"]
+        self.assertEqual((q["c"],q["p"],q["c"]-q["p"]),(-250,150,-400))
+        self.assertEqual(q["oi_date"],"2026-12-21")
+        self.assertEqual(len(q["strikes"]),10)
+
+    def test_source_date_time_and_invalid_row(self):
+        now=clock("12:00")
+        for patch_value in ({"tdate":"2026-12-21"},{"updated":"11:50:00"},
+                            {"session":"夜盤"},{"expiry":"2026-12-21"}):
+            with self.assertRaises(ValueError):
+                f.parse(dict(data(now),**patch_value),now,"day","2026-12-22/day")
+        payload=data(now);payload["rows"][0]["C"]["net"]=999
+        with self.assertRaises(ValueError):f.parse(payload,now,"day","2026-12-22/day")
+
+    def test_same_time_delta_is_not_total(self):
+        a=record("12:00",price=39300,cs=100,pb=100)
+        b=record("12:05",price=39250,cs=110,pb=110)
+        c=record("12:10",price=39200,cs=120,pb=120)
+        d=record("12:15",price=39050,cs=160,pb=160)
+        out=f.assess(d["snapshot"],[a,b,c])
+        self.assertEqual((out["w5"]["c"],out["w5"]["p"],out["w5"]["bias"]),(-400,400,-800))
+        self.assertEqual((out["direction"],out["signal"],out["accelerating"]),("down","sync",True))
+
+    def test_bull_mirror_and_price_divergence(self):
+        a=record("12:00",price=39000)
+        b=record("12:05",price=38990,cb=130,ps=130)
+        out=f.assess(b["snapshot"],[a])
+        self.assertEqual((out["direction"],out["signal"]),("up","divergence"))
+
+    def test_gap_expiry_or_counter_reset_never_compares(self):
+        a=record("12:00",cs=140,pb=140)
+        b=record("12:05",cs=100,pb=160)
+        self.assertIsNone(f.window(b["snapshot"],[a],5))
+        b=record("12:05",cs=160,pb=160)
+        b["snapshot"]["expiry"]="2026-12-25"
+        self.assertIsNone(f.window(b["snapshot"],[a],5))
+        c=record("12:15",cs=180,pb=180)
+        self.assertIsNone(f.window(c["snapshot"],[a],15))
+
+    def test_moving_strike_range_not_false_total_increase(self):
+        a=record("12:00"); b=record("12:05",cs=120,pb=120)
+        del b["snapshot"]["strikes"]["38750"]
+        b["snapshot"]["strikes"]["39300"]=[100,90000,90000,100,0,0,1,1]
+        w=f.window(b["snapshot"],[a],5)
+        self.assertEqual((w["matched"],w["union"],w["bias"]),(9,11,-360))
+        del b["snapshot"]["strikes"]["38800"]
+        self.assertIsNone(f.window(b["snapshot"],[a],5))
+
+    def test_rate_limit_and_bucket_dedupe(self):
+        s={};now=clock("12:00")
+        with patch.dict(os.environ,{"TXO_FLOW_API_URL":"https://example.test/data"}),patch.object(f,"fetch",side_effect=f.RateLimit(1200)) as fetch:
+            f.poll(s,now,"day","2026-12-22/day",f.bucket(now,"day"))
+            f.poll(s,now+timedelta(minutes=1),"day","2026-12-22/day",f.bucket(now,"day"))
+            f.poll(s,now+timedelta(minutes=5),"day","2026-12-22/day",f.bucket(now+timedelta(minutes=5),"day"))
+            self.assertEqual(fetch.call_count,1)
+            self.assertIn("限流",s["flow_history"][-1]["error"])
+
+    def test_day_and_night_summary_buckets(self):
+        self.assertEqual(f.bucket(clock("08:45"),"day"),f.bucket(clock("08:49"),"day"))
+        self.assertNotEqual(f.bucket(clock("08:45"),"day"),f.bucket(clock("08:50"),"day"))
+        self.assertEqual(f.bucket(clock("15:00"),"night"),f.bucket(clock("15:14"),"night"))
+        self.assertNotEqual(f.bucket(clock("15:00"),"night"),f.bucket(clock("15:15"),"night"))
+
+    def test_periodic_summary_sent_without_new_signal(self):
+        now=clock("12:00")
+        source={"fut_last":39000,"fut_open":39000,"fut_high":39015,"fut_low":38990,
+                "fut_ref":39000,"fut_volume":42,"fut_id":"TXFA7-F","quote_date":"20261222",
+                "quote_time":"120000","option_error":"synthetic IV unavailable"}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            with patch.object(radar_v4,"DATA",directory),patch.object(radar_v4,"STATE",directory/"state.json"), \
+                 patch.object(main,"now_taipei",return_value=now),patch.object(main,"fetch_live",return_value=source), \
+                 patch.object(main,"fetch_night_close",return_value=None),patch.object(radar_v4,"deliver") as send, \
+                 patch.dict(os.environ,{"FORCE_SEND":"0","DRY_RUN":"0","TXO_FLOW_API_URL":"https://example.test/data"}), \
+                 patch.object(f,"fetch",return_value=record("12:00")["snapshot"]) as fetch:
+                self.assertEqual(radar_v4.run(main),0)
+                self.assertIn("定期分析",send.call_args.args[1])
+                self.assertIn("第三方主動買賣量",send.call_args.args[1])
+                self.assertTrue(send.call_args.kwargs["private"])
+                self.assertEqual(fetch.call_count,1)
+                # Opening-watch-like repeat in same bucket: no second periodic analysis.
+                now=clock("12:01")
+                source["quote_time"]="120100"
+                main.now_taipei.return_value=now
+                self.assertEqual(radar_v4.run(main),0)
+                self.assertEqual(send.call_count,1)
+                self.assertEqual(fetch.call_count,1)
+                self.assertEqual(radar_v4.load()["last_summary_bucket"],f.bucket(now,"day"))
+
+    def test_render_never_cross_confirms_wrong_expiry(self):
+        a=record("12:00");b=record("12:05",price=38900,cs=130,pb=130)
+        m={"expiry":"2026-12-25T13:30:00+08:00","ts":b["snapshot"]["ts"],
+           "fut":38900,"pressure":{"direction":"down"}}
+        text=f.render(b,[a,b],m)
+        self.assertNotIn("三重條件同向",text)
+        self.assertIn("未能匹配",text)
+
+if __name__=="__main__":
+    unittest.main()

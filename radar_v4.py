@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import median
 import radar_v5 as v5
+import flow_v52 as flow
 
 VERSION = 4
 DATA = Path("v4_data")
@@ -20,7 +21,7 @@ NAMES = {"A":"底部背離", "B":"多方轉折", "C":"上漲加速",
 COST = 100.0  # TWD round trip, configurable assumption, includes estimated fees/tax only
 MAX_SPREAD = .35
 MAX_AGE = 180
-RELEASE = "V5.1"
+RELEASE = "V5.2"
 PARITY_BAND = 1000
 MAX_PARITY_PAIRS = 7
 MAX_ROWS = 9000
@@ -396,10 +397,21 @@ def message(row,prior,active,new,now):
     lines.append("資料為行情快照，非連續5分K；成交口數非主動買賣。訊號未經多日驗證。")
     return "\n".join(lines)
 
-def deliver(legacy,msg,dry):
-    print(msg)
+def deliver(legacy,msg,dry,private=False):
+    # Public Actions logs must not publish the third-party flow payload.
+    print("V5.2 私人 Telegram 分析已準備（含第三方籌碼，省略公開日誌）" if private else msg)
     if dry:return
-    try:legacy.send_telegram(msg)
+    try:
+        # Telegram allows 4096 characters; split at line boundaries if necessary.
+        parts=[];part=""
+        for line in msg.splitlines(keepends=True):
+            if len((part+line).encode("utf-16-le"))//2>3800 and part:
+                parts.append(part.rstrip());part=""
+            while len(line.encode("utf-16-le"))//2>3800:
+                parts.append(line[:1800]);line=line[1800:]
+            part+=line
+        if part:parts.append(part.rstrip())
+        for part in parts:legacy.send_telegram(part)
     except Exception as e:
         # requests errors can contain a URL with the bot token; never print raw error.
         raise RuntimeError("Telegram 發送失敗："+(str(e) if isinstance(e,RuntimeError) and str(e).startswith("Telegram 傳送失敗 HTTP ") else type(e).__name__)) from None
@@ -479,6 +491,21 @@ def self_test(legacy):
     print("V4 self-test PASS: IV, quote time, symmetric signals, matched volume, missing future")
     return 0
 
+def periodic_context(s,now,session,sid,force=False):
+    b=flow.bucket(now,session)
+    due=s.get("last_summary_bucket")!=b
+    rec=flow.poll(s,now,session,sid,b) if due or force else None
+    return b,due,rec
+
+def send_periodic(legacy,s,b,due,rec,msg,dry,m=None):
+    if rec is not None:
+        msg += "\n\n"+flow.render(rec,s.get("flow_history",[]),m)
+    # Save source request/backoff even when Telegram fails.
+    save(s)
+    deliver(legacy,msg,dry,private=bool(rec and rec.get("snapshot")))
+    if due and not dry:
+        s["last_summary_bucket"]=b;save(s)
+
 def run(legacy):
     if "--self-test" in sys.argv:return self_test(legacy)
     now=legacy.now_taipei()
@@ -508,15 +535,25 @@ def run(legacy):
     except Exception as e:
         s["futures_fail"]=s.get("futures_fail",0)+1;save(s)
         detail=str(e) if isinstance(e,(ValueError,RuntimeError)) else type(e).__name__
-        print("V5 期貨即時資料不可用，暫停全部訊號："+detail)
-        if force or s["futures_fail"] in (1,3):
-            deliver(legacy,f"TXO IV {RELEASE} 資料品質警報｜{now:%m/%d %H:%M:%S} 台灣\n{detail}。暫停全部判讀（連續 {s['futures_fail']} 次）。",dry)
+        print("V5.2 期交所期貨即時資料不可用，暫停期貨／IV訊號："+detail)
+        # External net flow may still be usable even when the exchange futures quote fails.
+        if legacy.session_of(now)!=session or session_id(now,session)!=sid:return 1
+        b,due,rec=periodic_context(s,now,session,sid,force)
+        usable=bool(rec and rec.get("snapshot"))
+        if force or s["futures_fail"] in (1,3) or (due and usable):
+            send_periodic(legacy,s,b,due,rec,
+                f"TXO IV {RELEASE} 資料品質警報｜{now:%m/%d %H:%M:%S} 台灣\n{detail}。期交所期貨／IV判讀暫停（連續 {s['futures_fail']} 次）。",dry)
+        else:save(s)
+        # Failed source does not produce a market signal; valid independent flow still delivered.
         return 1
     futures_recovered=s.get("futures_fail",0)>0
     s["futures_fail"]=0
     if market and qt<=datetime.fromisoformat(market[-1]["ts"]):
         print("V5 重複或倒序行情，不新增訊號")
-        if force:deliver(legacy,f"TXO IV {RELEASE}：重複或倒序行情時間，無新訊號。",dry)
+        b,due,rec=periodic_context(s,now,session,sid,force)
+        if force or (due and rec and rec.get("snapshot")):
+            send_periodic(legacy,s,b,due,rec,f"TXO IV {RELEASE}：期交所重複或倒序行情時間，不新增訊號。",dry)
+        else:save(s)
         return 0
     rows=s["rows"]
     expiry=None;wings={};quotes={};vols={};forward=None;option_error=None
@@ -617,11 +654,17 @@ def run(legacy):
     if extra:msg+="\n異動："+"；".join(extra)
     if futures_recovered:msg="✅ 期貨行情恢復\n"+msg
     if option_recovered:msg="✅ IV資料品質恢復\n"+msg
-    summary=session=="day" and any(abs(now.hour*60+now.minute-int(t[:2])*60-int(t[3:]))<=4 for t in legacy.SUMMARY_TIMES)
-    # First actual day sample and stage changes notify, even when IV unavailable.
+    report_now=legacy.now_taipei()
+    b,due,rec=(periodic_context(s,report_now,session,sid,force)
+               if legacy.session_of(report_now)==session and session_id(report_now,session)==sid
+               else (None,False,None))
+    # Each scheduled 5-minute day / 15-minute night bucket returns analysis
+    # even without a newly triggered signal. Opening polling stays ~1 minute,
+    # but only periodic summaries fetch the external API. Existing event alerts remain.
     notify_quality=bool(option_error and s["option_fail"] in (1,3))
-    if force or futures_recovered or option_recovered or notify_quality or m["event"] or m["pressure_event"] or downgrade or (session=="day" and previous is None) or new or ended or extra or summary:
-        deliver(legacy,msg,dry)
+    if force or due or futures_recovered or option_recovered or notify_quality or m["event"] or m["pressure_event"] or downgrade or (session=="day" and previous is None) or new or ended or extra:
+        if due:msg+="\n定期分析："+("日盤約5分鐘" if session=="day" else "夜盤約15分鐘")
+        send_periodic(legacy,s,b,due,rec,msg,dry,m)
     else:print(msg)
     return 0
 
