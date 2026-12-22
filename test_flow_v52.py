@@ -82,6 +82,16 @@ class V52Tests(unittest.TestCase):
             self.assertEqual(fetch.call_count,1)
             self.assertIn("限流",s["flow_history"][-1]["error"])
 
+    def test_network_failure_has_diagnostic_but_no_secret(self):
+        import requests
+        s={};now=clock("12:00")
+        with patch.dict(os.environ,{"TXO_FLOW_API_URL":"https://example.test/secret"}),patch.object(f,"fetch",side_effect=requests.exceptions.ConnectTimeout("https://example.test/secret")) as fetch:
+            rec=f.poll(s,now,"day","2026-12-22/day",f.bucket(now,"day"))
+            self.assertIn("連線逾時",rec["error"])
+            self.assertNotIn("example.test",rec["error"])
+            f.poll(s,now+timedelta(minutes=1),"day","2026-12-22/day",f.bucket(now,"day"))
+            self.assertEqual(fetch.call_count,1)
+
     def test_new_secret_can_retry_missing_configuration_in_same_bucket(self):
         s={};now=clock("12:00");b=f.bucket(now,"day")
         with patch.dict(os.environ,{"TXO_FLOW_API_URL":""}),patch.object(f,"fetch",return_value=record("12:00")["snapshot"]) as fetch:

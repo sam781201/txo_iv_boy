@@ -100,7 +100,7 @@ def fetch(url,now,session,sid):
     if parts.scheme!="https" or not parts.hostname or parts.username or parts.password:
         raise ValueError("籌碼來源須為 HTTPS")
     # One bounded request. No redirects, no aggressive retries, no URL in logs.
-    with requests.get(url,timeout=(4,6),allow_redirects=False,stream=True,
+    with requests.get(url,timeout=(12,15),allow_redirects=False,stream=True,
                       headers={"Accept":"application/json","User-Agent":"TXO-IV-monitor/5.2"}) as resp:
         if resp.status_code in (429,503):
             raise RateLimit(retry_seconds(resp.headers.get("Retry-After"),now,900 if resp.status_code==429 else 300))
@@ -111,7 +111,29 @@ def fetch(url,now,session,sid):
             if len(body)>MAX_BYTES:raise ValueError("籌碼回應過大")
         try:payload=json.loads(body)
         except (ValueError,UnicodeError):raise ValueError("籌碼來源非有效 JSON") from None
-    return parse(payload,now,session,sid)
+    # A slow but successful response is checked against its receipt time,
+    # rather than an earlier request-start clock.
+    return parse(payload,datetime.now(now.tzinfo),session,sid)
+
+def network_error(exc):
+    # Categorize exception classes only; never include the URL, credentials,
+    # proxy address, raw exception message or response payload.
+    names=set();queue=[exc];seen=set()
+    while queue and len(seen)<20:
+        e=queue.pop()
+        if not isinstance(e,BaseException) or id(e) in seen:continue
+        seen.add(id(e));names.add(type(e).__name__)
+        queue.extend(x for x in (e.__cause__,e.__context__,*e.args) if isinstance(x,BaseException))
+        reason=getattr(e,"reason",None)
+        if isinstance(reason,BaseException):queue.append(reason)
+    if names & {"NameResolutionError","gaierror"}:return "籌碼來源 DNS 解析失敗"
+    if names & {"SSLError","SSLCertVerificationError","CertificateError"}:return "籌碼來源 TLS 憑證驗證失敗"
+    if names & {"ProxyError"}:return "籌碼來源代理連線失敗"
+    if names & {"ConnectTimeout","ConnectTimeoutError"}:return "籌碼來源連線逾時"
+    if names & {"ReadTimeout","ReadTimeoutError"}:return "籌碼來源讀取逾時"
+    if names & {"ConnectionRefusedError","NewConnectionError"}:return "籌碼來源無法建立連線"
+    if names & {"InvalidURL","InvalidSchema","MissingSchema"}:return "籌碼來源網址格式不合格"
+    return "籌碼來源網路連線失敗"
 
 def poll(state,now,session,sid,send_bucket):
     history=state.setdefault("flow_history",[])
@@ -140,6 +162,8 @@ def poll(state,now,session,sid,send_bucket):
             except OverflowError:until=datetime.max.replace(tzinfo=now.tzinfo)
             state["flow_retry_after"]=until.isoformat()
             rec["error"]="籌碼來源限流／暫停服務，依 Retry-After 等待"
+        except requests.exceptions.RequestException as exc:
+            rec["error"]=network_error(exc)+"（本輪不重試）"
         except ValueError as exc:
             # Only our own fixed validation messages, not requests URLs or response bodies.
             rec["error"]=str(exc) if type(exc) is ValueError else "籌碼來源資料不合格"
