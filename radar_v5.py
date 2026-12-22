@@ -161,6 +161,107 @@ def assess(row,history):
         out.update(level=0)
     return out
 
+# V5.1: 15-delta IV relative pressure, NOT signed option flow or open interest.
+PRESSURE_NAMES={"pressure":"雙側IV壓力","sync":"價格與IV同步",
+                "divergence":"價格與IV背離"}
+PRESSURE_SIDE={"down":"偏空","up":"偏多"}
+
+def pressure_valid(row):
+    return (bool(row.get("expiry")) and not row.get("option_error") and
+            all(positive(row.get(k)) for k in ("fut","call15","put15")))
+
+def pressure_window(row,history,horizon):
+    """Matched expiry and consecutive observed data; no interpolation or gap fill."""
+    if not pressure_valid(row):return None
+    day=row["session_id"].endswith("/day")
+    # Ordinary night polling is every 15 minutes; no invented 5-minute sample.
+    tolerance=2 if horizon==5 else 3
+    cap=8 if day else 20
+    timeline=sorted([q for q in history if same_market(row,q) and elapsed(row,q)>0],key=ts)
+    candidates=[q for q in timeline if abs(elapsed(row,q)-horizon)<=tolerance
+                and pressure_valid(q) and q.get("expiry")==row["expiry"]]
+    if not candidates:return None
+    old=min(candidates,key=lambda q:abs(elapsed(row,q)-horizon))
+    path=sorted([q for q in history if ts(old)<=ts(q)<ts(row)],key=ts)+[row]
+    if any(not same_market(row,q) or not pressure_valid(q) or q["expiry"]!=row["expiry"] for q in path):return None
+    if any(not 0<elapsed(b,a)<=cap for a,b in zip(path,path[1:])):return None
+    dc=100*(row["call15"]-old["call15"])
+    dp=100*(row["put15"]-old["put15"])
+    return {"minutes":elapsed(row,old),"price":row["fut"]-old["fut"],
+            "call_pp":dc,"put_pp":dp,"rr_pp":dc-dp}
+
+def pressure_direction(w):
+    # Require both wings, not a one-sided IV jump or a general volatility change.
+    if w is None:return None
+    dc,dp,rr=w["call_pp"],w["put_pp"],w["rr_pp"]
+    eps=1e-8
+    if dc<=-1+eps and dp>=1-eps and rr<=-2+eps:return "down"
+    if dc>=1-eps and dp<=-1+eps and rr>=2-eps:return "up"
+    return None
+
+def pressure_assess(row,history):
+    """Independent V5.1 warning; never promotes original V5 red confirmation."""
+    w5=pressure_window(row,history,5)
+    w15=pressure_window(row,history,15)
+    out={"window5":w5,"window15":w15,"direction":None,"signal":None,
+         "accelerating":False,"short_rate_ppm":None,"prior_rate_ppm":None,
+         "after_fade":False,"basis":None}
+    w=w5 if w5 is not None else w15
+    direction=pressure_direction(w)
+    if direction is None:return out
+    out.update(direction=direction,basis=5 if w5 is not None else 15,signal="pressure")
+    sign=-1 if direction=="down" else 1
+    F=row["fut"]
+    aligned=sign*w["price"]
+    if aligned>=max(60,F*.0015):out["signal"]="sync"
+    elif aligned<=max(25,F*.00075):out["signal"]="divergence"
+    # Compare the recent slope to the NON-overlapping preceding interval.
+    # Full-window agreement prevents labeling a minor rebound as sustained pressure.
+    if w5 is not None and w15 is not None and w15["minutes"]-w5["minutes"]>=5:
+        short=sign*w5["rr_pp"]/w5["minutes"]
+        prior=sign*(w15["rr_pp"]-w5["rr_pp"])/(w15["minutes"]-w5["minutes"])
+        out.update(short_rate_ppm=short,prior_rate_ppm=prior)
+        out["accelerating"]=(pressure_direction(w15)==direction and
+                              prior>=-1e-8 and short>=.4-1e-8 and short>=1.5*prior-1e-8)
+        out["after_fade"]=(out["signal"]=="divergence" and
+                            sign*(w15["price"]-w5["price"])>=max(60,F*.0015))
+    return out
+
+def pressure_signature(p):
+    if not p or not p.get("direction"):return None
+    return (p["direction"],p["signal"],p["accelerating"],p["after_fade"])
+
+def pressure_event(row,history):
+    """Notify on state change only, including losing comparability/clearing."""
+    current=pressure_signature(row.get("pressure"))
+    cap=8 if row["session_id"].endswith("/day") else 20
+    prev=next((q for q in reversed(history) if same_market(row,q) and 0<elapsed(row,q)),None)
+    previous=pressure_signature(prev.get("pressure")) if prev and elapsed(row,prev)<=cap else None
+    return (current is not None or previous is not None) and current!=previous
+
+def pressure_lines(row):
+    p=row.get("pressure") or {}
+    lines=["【V5.1 IV壓力／加速雷達】"]
+    for h in (5,15):
+        w=p.get("window"+str(h))
+        if w is None:lines.append(f"近{h}分：無同到期、連續可比快照");continue
+        lines.append(f"近{w['minutes']:.1f}分｜期貨 {w['price']:+.0f}點｜C IV {w['call_pp']:+.1f}、P IV {w['put_pp']:+.1f}、RR {w['rr_pp']:+.1f}pp")
+    if not p.get("direction"):
+        lines.append("雙側IV壓力：未達研究門檻" if p.get("window5") or p.get("window15") else "雙側IV壓力：資料不足，不判方向")
+        if row.get("pressure_event"):lines.append("原IV壓力警示解除／資料不足，非反向確認。")
+    else:
+        side=PRESSURE_SIDE[p["direction"]]
+        signal=PRESSURE_NAMES[p["signal"]]
+        lines.append(f"⚠️ {side}｜{signal}（以約{p['basis']}分鐘資料為準）")
+        if p["signal"]=="sync":lines.append("價格與雙側IV同方向變化，留意延續風險。")
+        elif p["signal"]=="divergence":
+            lines.append(("原方向急動後暫穩／反彈，" if p["after_fade"] else "價格尚未同步，")+f"但{side}IV壓力仍在增加，留意後續突破或背離失效。")
+        if p["short_rate_ppm"] is not None:
+            lines.append(f"RR方向速度：近段 {p['short_rate_ppm']:+.2f} vs 前段 {p['prior_rate_ppm']:+.2f} pp/分"+("｜加速警示" if p["accelerating"] else "｜未達加速門檻"))
+        else:lines.append("加速判斷：缺少獨立前段快照")
+    lines.append("IV是相對溢價代理，不是總C／總P籌碼、主動買賣差或OI；原始籌碼尚未接入。")
+    return lines
+
 def event(row,history):
     a=row["radar"]
     if a["level"]<1:return False
@@ -219,6 +320,7 @@ def render(row):
     else:lines.append("IV變化缺少同到期近期雙邊可比快照")
     for direction in ("down","up"):
         if a["evidence"][direction]:lines.append(("偏空" if direction=="down" else "偏多")+"證據："+ "、".join(NAMES[x] for x in a["evidence"][direction]))
+    lines.extend(pressure_lines(row))
     if num(row.get("ratio")):lines.append(f"C/P成交增量比 {row['ratio']:.2f}（非主動買賣方向）")
     lines.append("VWAP／CVD／真實盤中GEX／期現貨價差：未接入可靠資料，不納入燈號。")
     if a["level"]==3:lines.append("確認指規則成立，不代表下一段必跌／必漲；仍可能失效。")
@@ -228,17 +330,34 @@ def render(row):
 def export(rows,directory):
     fields=["ts","session_id","fut_month","fut_id","fut","open","ref","night_close","night_source","high","low","fut_volume","expiry","call15","put15","ratio","option_error"]
     extra=["level","direction","event","gap_pct","night_gap_pct","giveback_pct","iv_horizon","price_move","call_change_pp","put_change_pp","rr_change_pp","down_evidence","up_evidence","opening_range","recent_range"]
+    pressure_fields=["pressure_direction","pressure_signal","pressure_basis","pressure_accelerating","pressure_after_fade","pressure_short_rate_ppm","pressure_prior_rate_ppm","pressure_window5","pressure_window15","pressure_event"]
     with (directory/"v5_snapshots.csv").open("w",encoding="utf-8-sig",newline="") as f:
-        w=csv.DictWriter(f,fieldnames=fields+extra);w.writeheader()
+        w=csv.DictWriter(f,fieldnames=fields+extra+pressure_fields);w.writeheader()
         for q in rows:
             a=q["radar"];line={k:q.get(k) for k in fields}
             line.update({k:a.get(k) for k in extra});line["event"]=q.get("event")
             line.update(down_evidence=",".join(a["evidence"]["down"]),up_evidence=",".join(a["evidence"]["up"]))
             for k in ("opening_range","recent_range"):
                 if line[k] is not None:line[k]=json.dumps(line[k],ensure_ascii=False)
+            pressure=q.get("pressure") or {}
+            for name in pressure_fields:
+                key=name.removeprefix("pressure_")
+                val=q.get(name) if key=="event" else pressure.get(key)
+                if key in ("window5","window15") and val is not None:val=json.dumps(val,ensure_ascii=False)
+                line[name]=val
             w.writerow(line)
     report=backtest(rows)
     with (directory/"v5_backtest.csv").open("w",encoding="utf-8-sig",newline="") as f:
         w=csv.DictWriter(f,fieldnames=list(report[0]));w.writeheader();w.writerows(report)
+    # Independent V5.1 research series: level encodes pressure tier, not original V5 lights.
+    pressure_rows=[]
+    for q in rows:
+        p=q.get("pressure") or {}
+        level=3 if p.get("accelerating") else 2 if p.get("signal") in ("sync","divergence") else 1
+        pressure_rows.append(dict(q,event=bool(q.get("pressure_event") and p.get("direction")),
+                                  radar={"direction":p.get("direction"),"level":level}))
     (directory/"v5_backtest.json").write_text(json.dumps({"rows":len(rows),"results":report,
+        "v51_iv_pressure_results":backtest(pressure_rows),
+        "v51_tiers":{"1":"雙側IV壓力","2":"價格同步或背離","3":"IV壓力加速；非V5紅燈"},
         "limitations":"研究門檻未驗證；快照端點方向200點，不是交易獲利。缺未來樣本另列；到200點時間只代表觀測快照，非真實首次達標。"},ensure_ascii=False,indent=2),encoding="utf-8")
+

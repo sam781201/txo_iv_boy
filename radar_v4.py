@@ -20,7 +20,7 @@ NAMES = {"A":"底部背離", "B":"多方轉折", "C":"上漲加速",
 COST = 100.0  # TWD round trip, configurable assumption, includes estimated fees/tax only
 MAX_SPREAD = .35
 MAX_AGE = 180
-RELEASE = "V5.0"
+RELEASE = "V5.1"
 PARITY_BAND = 1000
 MAX_PARITY_PAIRS = 7
 MAX_ROWS = 9000
@@ -589,6 +589,8 @@ def run(legacy):
         else:
             fallback=v5.approximate_night_close(market,m)
             if fallback:m.update(night_close=fallback["price"],night_source=fallback["source"])
+    m["pressure"]=v5.pressure_assess(m,market)
+    m["pressure_event"]=v5.pressure_event(m,market)
     m["radar"]=v5.assess(m,market)
     m["event"]=v5.event(m,market)
     previous=next((q for q in reversed(market) if v5.same_market(m,q)),None)
@@ -618,7 +620,8 @@ def run(legacy):
     summary=session=="day" and any(abs(now.hour*60+now.minute-int(t[:2])*60-int(t[3:]))<=4 for t in legacy.SUMMARY_TIMES)
     # First actual day sample and stage changes notify, even when IV unavailable.
     notify_quality=bool(option_error and s["option_fail"] in (1,3))
-    if force or futures_recovered or option_recovered or notify_quality or m["event"] or downgrade or (session=="day" and previous is None) or new or ended or extra or summary:
+    if force or futures_recovered or option_recovered or notify_quality or m["event"] or m["pressure_event"] or downgrade or (session=="day" and previous is None) or new or ended or extra or summary:
         deliver(legacy,msg,dry)
     else:print(msg)
     return 0
+

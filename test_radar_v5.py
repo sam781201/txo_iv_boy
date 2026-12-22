@@ -100,6 +100,91 @@ class V5Tests(unittest.TestCase):
         later=next(x for x in result if x["direction"]=="down" and x["level"]==1 and x["minutes"]==15)
         self.assertEqual((later["valid"],later["hits"],later["missing_future"]),(0,0,1))
 
+    def test_v51_bearish_pressure_acceleration_and_sync(self):
+        past=[row("11:55",39200,c=.45,p=.40),row("12:00",39170,c=.445,p=.405),
+              row("12:05",39150,c=.44,p=.41)]
+        cur=row("12:10",39030,c=.42,p=.44)
+        a=v5.pressure_assess(cur,past)
+        self.assertEqual((a["direction"],a["signal"],a["accelerating"]),("down","sync",True))
+        self.assertAlmostEqual(a["window5"]["rr_pp"],-5)
+        self.assertAlmostEqual(a["window15"]["rr_pp"],-7)
+        self.assertAlmostEqual(a["short_rate_ppm"],1)
+        self.assertAlmostEqual(a["prior_rate_ppm"],.2)
+
+    def test_v51_bullish_pressure_is_symmetric(self):
+        past=[row("11:55",39000,c=.40,p=.45),row("12:00",39030,c=.405,p=.445),
+              row("12:05",39050,c=.41,p=.44)]
+        a=v5.pressure_assess(row("12:10",39170,c=.44,p=.42),past)
+        self.assertEqual((a["direction"],a["signal"],a["accelerating"]),("up","sync",True))
+
+    def test_v51_price_stabilizes_but_iv_pressure_keeps_rising(self):
+        past=[row("11:55",39300,c=.45,p=.40),row("12:00",39220,c=.445,p=.405),
+              row("12:05",39150,c=.44,p=.41)]
+        cur=row("12:10",39165,c=.42,p=.44)
+        a=v5.pressure_assess(cur,past)
+        self.assertEqual((a["direction"],a["signal"],a["after_fade"]),("down","divergence",True))
+        cur["pressure"]=a
+        text="\n".join(v5.pressure_lines(cur))
+        self.assertIn("暫穩",text)
+        self.assertIn("不是總C／總P籌碼",text)
+
+    def test_v51_single_wing_or_both_iv_rising_not_signed_pressure(self):
+        for c,p in ((.40,.44),(.41,.44),(.39,.39)):
+            a=v5.pressure_assess(row("12:10",39000,c=c,p=p),[row("12:05",39100,c=.40,p=.40)])
+            self.assertIsNone(a["direction"])
+
+    def test_v51_no_cross_expiry_session_or_contract_and_no_gap_fill(self):
+        cur=row("12:10",39000,c=.42,p=.44)
+        old=row("11:55",39200,c=.45,p=.40)
+        for middle in [row("12:05",39150,c=.44,p=.41,expiry="2026-12-23T13:30:00+08:00"),
+                       row("12:05",39150,c=.44,p=.41,contract="202702"),
+                       row("12:05",39150,c=.44,p=.41,session="2026-12-18/night"),
+                       dict(row("12:05",39150,c=.44,p=.41),option_error="bad")]:
+            a=v5.pressure_assess(cur,[old,row("12:00",39180,c=.445,p=.405),middle])
+            self.assertIsNone(a["window5"])
+            self.assertIsNone(a["window15"])
+        a=v5.pressure_assess(cur,[old])
+        self.assertIsNone(a["window15"])
+
+    def test_v51_missing_5min_night_only_15min_no_acceleration(self):
+        old=row("16:00",39150,c=.44,p=.41,session="2026-12-18/night")
+        cur=row("16:15",39000,c=.42,p=.44,session="2026-12-18/night")
+        a=v5.pressure_assess(cur,[old])
+        self.assertEqual((a["direction"],a["basis"],a["accelerating"]),("down",15,False))
+        self.assertIsNone(a["window5"])
+
+    def test_v51_alert_state_change_not_repeated(self):
+        old=row("12:00",39150,c=.44,p=.41)
+        cur=row("12:05",39000,c=.42,p=.44)
+        cur["pressure"]=v5.pressure_assess(cur,[old])
+        self.assertTrue(v5.pressure_event(cur,[old]))
+        next_row=row("12:10",38850,c=.40,p=.47)
+        next_row["pressure"]=v5.pressure_assess(next_row,[old,cur])
+        self.assertFalse(v5.pressure_event(next_row,[old,cur]))
+        unclear=row("12:15",38850,c=None,p=None)
+        unclear["pressure"]=v5.pressure_assess(unclear,[old,cur,next_row])
+        self.assertTrue(v5.pressure_event(unclear,[old,cur,next_row]))
+        self.assertIsNone(unclear["pressure"]["direction"])
+
+    def test_v51_export_retains_old_rows_and_distinct_backtest(self):
+        import csv,json
+        a=row("12:00",39150,c=.44,p=.41)
+        a["radar"]=v5.assess(a,[])
+        b=row("12:05",39000,c=.42,p=.44)
+        b["radar"]=v5.assess(b,[a]);b["pressure"]=v5.pressure_assess(b,[a])
+        b["pressure_event"]=True
+        with tempfile.TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            v5.export([a,b],directory)
+            with (directory/"v5_snapshots.csv").open(encoding="utf-8-sig") as f:
+                records=list(csv.DictReader(f))
+            self.assertEqual(records[0]["pressure_direction"],"")
+            self.assertEqual(records[1]["pressure_direction"],"down")
+            self.assertIn("rr_pp",records[1]["pressure_window5"])
+            report=json.loads((directory/"v5_backtest.json").read_text())
+            self.assertIn("results",report)
+            self.assertIn("v51_iv_pressure_results",report)
+
     def test_live_run_saves_price_only_radar_and_reports_quality(self):
         now=datetime(2026,12,18,8,45,10,tzinfo=TZ)
         data={"fut_last":39500,"fut_open":39500,"fut_high":39500,"fut_low":39500,
@@ -117,6 +202,8 @@ class V5Tests(unittest.TestCase):
                 self.assertEqual(state["market_rows"][0]["radar"]["level"],1)
                 self.assertEqual(state["market_rows"][0]["radar"]["direction"],"down")
                 self.assertIn("IV暫停",send.call_args.args[1])
+                self.assertIn("V5.1 IV壓力",send.call_args.args[1])
+                self.assertIsNone(state["market_rows"][0]["pressure"]["direction"])
                 self.assertTrue((directory/"v5_backtest.csv").exists())
 
     def test_stale_futures_suppresses_price_and_iv(self):
@@ -165,3 +252,4 @@ class V5Tests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
