@@ -65,3 +65,9 @@ Telegram 的 10/15/25Δ 分別顯示最接近目標 Delta 的真實 Call/Put 履
 - 保留 V5.2 原本的資料品質檢查、取樣頻率、IV、A～F、籌碼規則及 CSV 回測；不新增下單或未驗證機率。資料逾時明確標示，不捏造籌碼。
 - 籌碼與期交所的到期日、時鐘、價格不匹配時分開判讀；只有匹配才合併方向證據。集中價位只是觀察位置，非保證支撐壓力。
 - 若需要回到完整技術版，設定 GitHub Actions repository variable `TXO_REPORT_STYLE=detail`，或執行時設同名環境變數。預設不需改 Secrets。
+
+
+## V5.3.1｜第三方 API 連線診斷
+
+- `TXO_FLOW_API_URL` 可填完整 HTTPS JSON API，亦可填該來源首頁（程式自動補上已驗證的 `/data?v=txo_iv_bot`）。維持單次請求，不增加查詢頻率。
+- Actions 只輸出安全診斷：首頁或資料端點類型、等待 HTTP headers 或 body、耗時、HTTP 狀態碼與錯誤分類。不輸出任何來源網址、查詢字串、原始回應或憑證。

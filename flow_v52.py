@@ -5,7 +5,8 @@ import json
 import math
 import os
 import re
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
+from time import monotonic
 import requests
 
 MAX_BYTES=1_000_000
@@ -95,22 +96,42 @@ def retry_seconds(value,now,default):
             return max(default,int((t-now).total_seconds())+1)
         except (TypeError,ValueError,OverflowError):return default
 
-def fetch(url,now,session,sid):
-    parts=urlsplit(url)
+def api_endpoint(url):
+    """Allow either the site home page or the known JSON endpoint."""
+    parts=urlsplit(url.strip())
     if parts.scheme!="https" or not parts.hostname or parts.username or parts.password:
         raise ValueError("籌碼來源須為 HTTPS")
-    # One bounded request. No redirects, no aggressive retries, no URL in logs.
-    with requests.get(url,timeout=(12,15),allow_redirects=False,stream=True,
-                      headers={"Accept":"application/json","User-Agent":"TXO-IV-monitor/5.2"}) as resp:
-        if resp.status_code in (429,503):
-            raise RateLimit(retry_seconds(resp.headers.get("Retry-After"),now,900 if resp.status_code==429 else 300))
-        if resp.status_code!=200:raise ValueError(f"籌碼來源 HTTP {resp.status_code}")
-        body=bytearray()
-        for chunk in resp.iter_content(chunk_size=16384):
-            body.extend(chunk)
-            if len(body)>MAX_BYTES:raise ValueError("籌碼回應過大")
-        try:payload=json.loads(body)
-        except (ValueError,UnicodeError):raise ValueError("籌碼來源非有效 JSON") from None
+    if parts.path in ("","/"):
+        # Resolve the already verified data route, not a redirect or a retry.
+        query=parts.query or "v=txo_iv_bot"
+        return urlunsplit((parts.scheme,parts.netloc,"/data",query,"")),"homepage->data"
+    return urlunsplit((parts.scheme,parts.netloc,parts.path,parts.query,"")),("data" if parts.path=="/data" else "custom")
+
+def fetch(url,now,session,sid):
+    url,endpoint=api_endpoint(url)
+    # Single bounded request. Only log safe phase/elapsed/status, never
+    # hostname, endpoint contents, headers, response body or exception text.
+    started=monotonic()
+    print(f"Flow API request: endpoint={endpoint}; waiting for HTTP headers",flush=True)
+    phase="headers"
+    try:
+        with requests.get(url,timeout=(12,15),allow_redirects=False,stream=True,
+                          headers={"Accept":"application/json","User-Agent":"TXO-IV-monitor/5.2"}) as resp:
+            print(f"Flow API HTTP status={resp.status_code}; headers received after {monotonic()-started:.2f}s",flush=True)
+            if resp.status_code in (429,503):
+                raise RateLimit(retry_seconds(resp.headers.get("Retry-After"),now,900 if resp.status_code==429 else 300))
+            if resp.status_code!=200:raise ValueError(f"籌碼來源 HTTP {resp.status_code}")
+            phase="body"
+            body=bytearray()
+            for chunk in resp.iter_content(chunk_size=16384):
+                body.extend(chunk)
+                if len(body)>MAX_BYTES:raise ValueError("籌碼回應過大")
+            print(f"Flow API body received after {monotonic()-started:.2f}s",flush=True)
+            try:payload=json.loads(body)
+            except (ValueError,UnicodeError):raise ValueError("籌碼來源非有效 JSON") from None
+    except requests.exceptions.RequestException as exc:
+        print(f"Flow API request failed: phase={phase}; elapsed={monotonic()-started:.2f}s; {network_error(exc)}",flush=True)
+        raise
     # A slow but successful response is checked against its receipt time,
     # rather than an earlier request-start clock.
     return parse(payload,datetime.now(now.tzinfo),session,sid)

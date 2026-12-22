@@ -82,6 +82,32 @@ class V52Tests(unittest.TestCase):
             self.assertEqual(fetch.call_count,1)
             self.assertIn("限流",s["flow_history"][-1]["error"])
 
+    def test_homepage_url_is_normalized_to_data_endpoint(self):
+        self.assertEqual(f.api_endpoint("https://example.test/"),
+                         ("https://example.test/data?v=txo_iv_bot","homepage->data"))
+        self.assertEqual(f.api_endpoint("https://example.test"),
+                         ("https://example.test/data?v=txo_iv_bot","homepage->data"))
+        self.assertEqual(f.api_endpoint("https://example.test/data?v=abc"),
+                         ("https://example.test/data?v=abc","data"))
+        self.assertEqual(f.api_endpoint("https://example.test/custom?key=abc"),
+                         ("https://example.test/custom?key=abc","custom"))
+        with self.assertRaises(ValueError):
+            f.api_endpoint("http://example.test/data")
+
+    def test_fetch_diagnostics_do_not_expose_url_and_send_one_request(self):
+        import io
+        import requests
+        from contextlib import redirect_stdout
+        out=io.StringIO()
+        with patch.object(f.requests,"get",side_effect=requests.exceptions.ReadTimeout("https://example.test/secret")) as get, redirect_stdout(out):
+            with self.assertRaises(requests.exceptions.ReadTimeout):
+                f.fetch("https://example.test/",clock("12:00"),"day","2026-12-22/day")
+        self.assertEqual(get.call_count,1)
+        self.assertEqual(get.call_args.args[0],"https://example.test/data?v=txo_iv_bot")
+        self.assertIn("phase=headers",out.getvalue())
+        self.assertNotIn("example.test",out.getvalue())
+        self.assertNotIn("secret",out.getvalue())
+
     def test_network_failure_has_diagnostic_but_no_secret(self):
         import requests
         s={};now=clock("12:00")
