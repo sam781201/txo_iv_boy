@@ -115,14 +115,19 @@ def fetch(url,now,session,sid):
 
 def poll(state,now,session,sid,send_bucket):
     history=state.setdefault("flow_history",[])
+    url=os.getenv("TXO_FLOW_API_URL","").strip()
     if history and history[-1].get("bucket")==send_bucket:
         last=history[-1]
-        snap=last.get("snapshot")
-        if snap and not clock_is_fresh(datetime.fromisoformat(snap["ts"]),now):
-            return {"bucket":send_bucket,"error":"本輪籌碼快照已過期","snapshot":None}
-        return last
+        # Configuration may be added mid-bucket. Missing configuration made
+        # no network request, so permit the first real request after setup.
+        if url and last.get("error")=="尚未設定 TXO_FLOW_API_URL，籌碼不判讀":
+            history.pop()
+        else:
+            snap=last.get("snapshot")
+            if snap and not clock_is_fresh(datetime.fromisoformat(snap["ts"]),now):
+                return {"bucket":send_bucket,"error":"本輪籌碼快照已過期","snapshot":None}
+            return last
     rec={"at":now.isoformat(),"bucket":send_bucket,"snapshot":None,"error":None}
-    url=os.getenv("TXO_FLOW_API_URL","").strip()
     limit=state.get("flow_retry_after")
     if not url:rec["error"]="尚未設定 TXO_FLOW_API_URL，籌碼不判讀"
     elif limit and datetime.fromisoformat(limit)>now:rec["error"]="籌碼來源暫停重試（限流／服務限制）"
@@ -259,3 +264,4 @@ def render(rec,history,m=None):
     else:lines.append("交易所期貨／IV不可用，只展示第三方有效籌碼，不作交叉確認。")
     lines.append("主動成交淨量非新增持倉；集中位置非保證支撐壓力，門檻待回測。")
     return "\n".join(lines)
+
