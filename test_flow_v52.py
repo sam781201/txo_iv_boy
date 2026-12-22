@@ -123,7 +123,8 @@ class V52Tests(unittest.TestCase):
                  patch.object(f,"fetch",return_value=record("12:00")["snapshot"]) as fetch:
                 self.assertEqual(radar_v4.run(main),0)
                 self.assertIn("定期分析",send.call_args.args[1])
-                self.assertIn("第三方主動買賣量",send.call_args.args[1])
+                self.assertIn("籌碼：",send.call_args.args[1])
+                self.assertNotIn("15Δ",send.call_args.args[1])
                 self.assertTrue(send.call_args.kwargs["private"])
                 self.assertEqual(fetch.call_count,1)
                 # Opening-watch-like repeat in same bucket: no second periodic analysis.
@@ -147,9 +148,40 @@ class V52Tests(unittest.TestCase):
                  patch.dict(os.environ,{"FORCE_SEND":"0","DRY_RUN":"0","TXO_FLOW_API_URL":"https://example.test/data"}), \
                  patch.object(f,"fetch",return_value=record("12:00")["snapshot"]):
                 self.assertEqual(radar_v4.run(main),1)
-                self.assertIn("只展示第三方有效籌碼",send.call_args.args[1])
+                self.assertIn("資料不足，暫不判方向",send.call_args.args[1])
+                self.assertIn("籌碼來源大台",send.call_args.args[1])
                 self.assertTrue(send.call_args.kwargs["private"])
                 self.assertEqual(radar_v4.load().get("market_rows",[]),[])
+
+    def test_brief_plain_language_and_matched_flow_conflict(self):
+        a=record("12:00")
+        b=record("12:05",price=38900,cs=130,pb=130)
+        m=dict(expiry="2026-12-23T13:30:00+08:00",ts=b["snapshot"]["ts"],fut=38900,
+            session_id="2026-12-22/day",low=38800,high=39100,open=39000,
+            radar={"direction":"up","evidence":{"up":["range_break"],"down":[]},
+                   "available":{"iv":True}},pressure={"direction":"up","signal":"sync"})
+        msg=radar_v4.brief_report(clock("12:05"),m,b,[a,b],due=True)
+        self.assertIn("多空訊號衝突",msg)
+        self.assertIn("買權淨賣增加",msg)
+        self.assertIn("38,900",msg)
+        self.assertNotIn("15Δ",msg)
+        self.assertLess(len(msg),500)
+        m["expiry"]="2026-12-25T13:30:00+08:00"
+        msg=radar_v4.brief_report(clock("12:05"),m,b,[a,b],due=True)
+        self.assertIn("偏多｜",msg)
+        self.assertIn("分開觀察",msg)
+        self.assertNotIn("多空訊號衝突",msg)
+
+    def test_brief_missing_flow_does_not_invent_direction(self):
+        m=dict(expiry=None,ts=clock("12:05").isoformat(),fut=38900,
+            session_id="2026-12-22/day",low=38800,high=39100,open=39000,
+            radar={"direction":None,"evidence":{"up":[],"down":[]},
+                   "available":{"iv":False}},pressure={},option_error="invalid")
+        msg=radar_v4.brief_report(clock("12:05"),m,{"error":"籌碼來源讀取逾時"},[],due=True)
+        self.assertIn("籌碼未判讀（連線逾時）",msg)
+        self.assertIn("方向未確認",msg)
+        self.assertIn("IV暫停",msg)
+        self.assertNotIn("偏空｜",msg)
 
     def test_render_never_cross_confirms_wrong_expiry(self):
         a=record("12:00");b=record("12:05",price=38900,cs=130,pb=130)

@@ -21,7 +21,7 @@ NAMES = {"A":"底部背離", "B":"多方轉折", "C":"上漲加速",
 COST = 100.0  # TWD round trip, configurable assumption, includes estimated fees/tax only
 MAX_SPREAD = .35
 MAX_AGE = 180
-RELEASE = "V5.2"
+RELEASE = "V5.3"
 PARITY_BAND = 1000
 MAX_PARITY_PAIRS = 7
 MAX_ROWS = 9000
@@ -497,9 +497,114 @@ def periodic_context(s,now,session,sid,force=False):
     rec=flow.poll(s,now,session,sid,b) if due or force else None
     return b,due,rec
 
-def send_periodic(legacy,s,b,due,rec,msg,dry,m=None):
-    if rec is not None:
+def brief_report(now, m, rec, history, *, due=False, previous=None, active=(),
+                 ended=(), extra=(), downgrade=False, recovery=False,
+                 exchange_status="期貨／IV資料暫停"):
+    """Translate the existing research rules into a concise, quality-gated report."""
+    side_name={"up":"偏多","down":"偏空"}
+    reasons=[]; directions=set(); levels=[]; notes=[]
+    q=rec.get("snapshot") if rec else None
+    if m:
+        price=m["fut"]
+        price_line=f"台指期 {price:,.0f} 點"
+        if previous and v5.same_market(m,previous):
+            dt=v5.elapsed(m,previous)
+            if 0<dt<=(8 if m["session_id"].endswith("/day") else 20):
+                price_line+=f"｜近{dt:.0f}分 {price-previous['fut']:+,.0f} 點"
+        if v5.positive(m.get("open")):
+            price_line+=f"｜較開盤 {price-m['open']:+,.0f} 點"
+        a=m["radar"]; p=m.get("pressure") or {}
+        if a["direction"]=="mixed":directions.update(("up","down"))
+        elif a["direction"] in side_name:directions.add(a["direction"])
+        radar_words={"gap_retrace":"開盤已回吐夜盤漲跌幅",
+                     "open_failure":"開盤原方向失守","range_break":"價格突破前段區間",
+                     "iv_divergence":"選擇權風險變化與價格不同步",
+                     "iv_reprice":"選擇權相對風險轉向","extreme_fade":"盤中急漲／急跌後回吐"}
+        for d in ("down","up"):
+            ev=a["evidence"][d]
+            if ev:reasons.append(side_name[d]+"："+ "、".join(radar_words[k] for k in ev))
+        if p.get("direction") in side_name:
+            d=p["direction"];directions.add(d)
+            iv_words="下跌保護變貴、上漲選擇權相對降溫" if d=="down" else "上漲選擇權變貴、下跌保護相對降溫"
+            if p["signal"]=="divergence":iv_words+="；價格尚未同步"
+            elif p["signal"]=="sync":iv_words+="；價格同步"
+            if p.get("accelerating"):iv_words+="，變化加快"
+            reasons.append("IV："+iv_words)
+        elif m.get("option_error"):
+            notes.append("IV暫停（報價品質不足）")
+        elif not (p.get("window5") or p.get("window15")):
+            notes.append("IV歷史資料不足")
+        else:notes.append("IV無明顯異動")
+        if active:
+            directions.update(d for d,keys in (("up","ABC"),("down","DEF")) if any(k in keys for k in active))
+            reasons.append("其他警訊："+"、".join(NAMES[k] for k in active))
+        r=a.get("recent_range") or a.get("opening_range")
+        if r:levels.append(f"前段高低 {r['low']:,.0f}～{r['high']:,.0f}")
+        elif v5.positive(m.get("low")) and v5.positive(m.get("high")):
+            levels.append(f"本盤高低 {m['low']:,.0f}～{m['high']:,.0f}")
+    else:
+        price_line="期交所行情未採用"
+        notes.append(exchange_status)
+    if q:
+        prior=[r for r in history if r.get("bucket")!=rec["bucket"]]
+        f=flow.assess(q,prior)
+        matching=bool(m and m.get("expiry") and m["expiry"][:10]==q["expiry"]
+                      and abs((datetime.fromisoformat(m["ts"])-flow.time(q)).total_seconds())<=90
+                      and abs(m["fut"]-q["fut"])<=max(50,m["fut"]*.0015))
+        if f["direction"]:
+            d=f["direction"]
+            if matching:directions.add(d)
+            desc="買權淨賣增加、賣權淨買增加" if d=="down" else "買權淨買增加、賣權淨賣增加"
+            if f["signal"]=="divergence":desc+="；價格尚未同步"
+            elif f["signal"]=="sync":desc+="；來源價格同步"
+            if f["accelerating"]:desc+="、速度加快"
+            reasons.append("籌碼："+desc+("（獨立訊號）" if not matching else ""))
+        else:
+            bias=q["c"]-q["p"]
+            desc=f"本盤多空力道 {bias:+,} 口（"+("偏多" if bias>0 else "偏空" if bias<0 else "持平")+"）"
+            desc+="；近期雙側訊號未達門檻" if f["w5"] or f["w15"] else "；近期變化待累積"
+            reasons.append("籌碼："+desc)
+        call=flow.top(q,"C","sell",True); put=flow.top(q,"P","sell",False)
+        if call:levels.append(f"上方買權賣量集中 {call[0]:,}")
+        if put:levels.append(f"下方賣權賣量集中 {put[0]:,}")
+        notes.append("籌碼"+q["ts"][11:19]+("，與期交所到期日／時間／價格未能匹配，分開觀察" if m and not matching else ""))
+        if not m:notes.append(f"籌碼來源大台 {q['fut']:,.0f}，無法交叉確認")
+    elif rec:
+        error=rec.get("error") or ""
+        why=("連線逾時" if "逾時" in error else "限流／服務暫停" if "限流" in error
+             else "尚未設定" if "尚未設定" in error else "資料未取得或不合格")
+        notes.append("籌碼未判讀（"+why+"）")
+    else:notes.append("本輪未更新籌碼")
+    if len(directions)>1:
+        outlook="🟡 多空訊號衝突"; watch="先看價格突破後，各項訊號是否轉為同向"
+    elif directions:
+        d=next(iter(directions));outlook=("🟢 偏空｜留意下跌風險" if d=="down" else "🔴 偏多｜留意上漲風險")
+        watch=("留意前低是否失守；若價格回穩且空方警訊消退，需重新評估" if d=="down"
+               else "留意前高是否突破；若價格回落且多方警訊消退，需重新評估")
+    elif not m:
+        outlook="⚪ 資料不足，暫不判方向";watch="等待期交所行情恢復，不以單一來源推斷"
+    elif not (a["available"]["iv"] or (p.get("window5") or p.get("window15"))):
+        outlook="⚪ 資料不足，方向未確認";watch="等待更多可比選擇權快照"
+    else:
+        outlook="🟡 暫無明確轉折訊號";watch="觀察前高低突破及選擇權風險是否同步"
+    lines=[f"TXO IV {RELEASE}｜{now:%m/%d %H:%M}｜"+("定期分析" if due else "異動更新"),
+           outlook,price_line,"原因："]
+    lines.extend("・"+reason for reason in reasons or ["目前沒有足夠的同向警訊"])
+    if extra:lines.append("異動："+"；".join(extra))
+    if downgrade or ended:lines.append("原警訊部分消退，並非反向確認")
+    if recovery:lines.append("✅ 行情或IV資料已恢復")
+    if levels:lines.append("觀察價位："+"；".join(levels))
+    if m:
+        notes.insert(0,"行情"+m["ts"][11:19]+(" 到期"+m["expiry"][:10] if m.get("expiry") else ""))
+    lines += ["接下來："+watch,"資料："+"；".join(notes),"研究警訊，非預測保證；集中價位不等於支撐壓力。"]
+    return "\n".join(lines)
+
+def send_periodic(legacy,s,b,due,rec,msg,dry,m=None,brief=None):
+    if brief is not None and os.getenv("TXO_REPORT_STYLE","").lower()!="detail":
+        msg=brief_report(m=m,rec=rec,history=s.get("flow_history",[]),due=due,**brief)
+    elif rec is not None:
         msg += "\n\n"+flow.render(rec,s.get("flow_history",[]),m)
+    if rec is not None:
         # Explicit redacted health verdict lets the owner verify integration
         # through public Actions logs without disclosing the source payload.
         print("V5.2 external flow validation PASS (payload redacted)" if rec.get("snapshot")
@@ -546,7 +651,7 @@ def run(legacy):
         usable=bool(rec and rec.get("snapshot"))
         if force or s["futures_fail"] in (1,3) or (due and usable):
             send_periodic(legacy,s,b,due,rec,
-                f"TXO IV {RELEASE} 資料品質警報｜{now:%m/%d %H:%M:%S} 台灣\n{detail}。期交所期貨／IV判讀暫停（連續 {s['futures_fail']} 次）。",dry)
+                f"TXO IV {RELEASE} 資料品質警報｜{now:%m/%d %H:%M:%S} 台灣\n{detail}。期交所期貨／IV判讀暫停（連續 {s['futures_fail']} 次）。",dry,brief={"now":now,"exchange_status":f"期貨／IV資料暫停（連續{s['futures_fail']}次）"})
         else:save(s)
         # Failed source does not produce a market signal; valid independent flow still delivered.
         return 1
@@ -556,7 +661,7 @@ def run(legacy):
         print("V5 重複或倒序行情，不新增訊號")
         b,due,rec=periodic_context(s,now,session,sid,force)
         if force or (due and rec and rec.get("snapshot")):
-            send_periodic(legacy,s,b,due,rec,f"TXO IV {RELEASE}：期交所重複或倒序行情時間，不新增訊號。",dry)
+            send_periodic(legacy,s,b,due,rec,f"TXO IV {RELEASE}：期交所重複或倒序行情時間，不新增訊號。",dry,brief={"now":now,"exchange_status":"期貨行情時間重複／倒序，暫停判讀"})
         else:save(s)
         return 0
     rows=s["rows"]
@@ -668,7 +773,7 @@ def run(legacy):
     notify_quality=bool(option_error and s["option_fail"] in (1,3))
     if force or due or futures_recovered or option_recovered or notify_quality or m["event"] or m["pressure_event"] or downgrade or (session=="day" and previous is None) or new or ended or extra:
         if due:msg+="\n定期分析："+("日盤約5分鐘" if session=="day" else "夜盤約15分鐘")
-        send_periodic(legacy,s,b,due,rec,msg,dry,m)
+        send_periodic(legacy,s,b,due,rec,msg,dry,m,brief=dict(now=report_now,previous=previous,active=active,ended=ended,extra=extra,downgrade=downgrade,recovery=futures_recovered or option_recovered))
     else:print(msg)
     return 0
 

@@ -202,7 +202,8 @@ class V5Tests(unittest.TestCase):
                 self.assertEqual(state["market_rows"][0]["radar"]["level"],1)
                 self.assertEqual(state["market_rows"][0]["radar"]["direction"],"down")
                 self.assertIn("IV暫停",send.call_args.args[1])
-                self.assertIn("V5.1 IV壓力",send.call_args.args[1])
+                self.assertIn("偏空｜",send.call_args.args[1])
+                self.assertNotIn("15Δ",send.call_args.args[1])
                 self.assertIsNone(state["market_rows"][0]["pressure"]["direction"])
                 self.assertTrue((directory/"v5_backtest.csv").exists())
 

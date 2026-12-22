@@ -1,4 +1,4 @@
-name: 台指選擇權 IV V5.2 -> Telegram
+name: 台指選擇權 IV V5.3 -> Telegram
 
 on:
   push:
@@ -50,7 +50,7 @@ jobs:
       - run: python -m unittest -v
   analyze:
     # Exact one-time deployment test; ordinary pushes remain CI-only.
-    if: github.event_name != 'push' || (github.event_name == 'push' && github.event.head_commit.message == 'V5.2 deploy periodic Telegram and external net flow' && github.run_attempt == 1)
+    if: github.event_name != 'push' || (github.event_name == 'push' && github.event.head_commit.message == 'V5.3 simplify Telegram reports' && github.run_attempt == 1)
     runs-on: ubuntu-latest
     timeout-minutes: 55
     steps:
@@ -82,9 +82,10 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TXO_REPORT_STYLE: ${{ vars.TXO_REPORT_STYLE }}
           TXO_FLOW_API_URL: ${{ secrets.TXO_FLOW_API_URL }}
           TELEGRAM_TEST_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.telegram_test_only && '1' || '0' }}
-          FORCE_SEND: ${{ (github.event_name == 'workflow_dispatch' && inputs.force_send || (github.event_name == 'push' && github.event.head_commit.message == 'V5.2 deploy periodic Telegram and external net flow' && github.run_attempt == 1)) && '1' || '0' }}
+          FORCE_SEND: ${{ (github.event_name == 'workflow_dispatch' && inputs.force_send || (github.event_name == 'push' && github.event.head_commit.message == 'V5.3 simplify Telegram reports' && github.run_attempt == 1)) && '1' || '0' }}
           OPENING_WATCH: ${{ github.event_name == 'schedule' && (github.event.schedule == '35 0 * * 1-5' || github.event.schedule == '45 0 * * 1-5') && '1' || '0' }}
         run: |
           if [ "$OPENING_WATCH" = "1" ]; then
