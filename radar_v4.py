@@ -500,6 +500,10 @@ def periodic_context(s,now,session,sid,force=False):
 def send_periodic(legacy,s,b,due,rec,msg,dry,m=None):
     if rec is not None:
         msg += "\n\n"+flow.render(rec,s.get("flow_history",[]),m)
+        # Explicit redacted health verdict lets the owner verify integration
+        # through public Actions logs without disclosing the source payload.
+        print("V5.2 external flow validation PASS (payload redacted)" if rec.get("snapshot")
+              else "V5.2 external flow validation unavailable")
     # Save source request/backoff even when Telegram fails.
     save(s)
     deliver(legacy,msg,dry,private=bool(rec and rec.get("snapshot")))

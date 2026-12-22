@@ -114,6 +114,22 @@ class V52Tests(unittest.TestCase):
                 self.assertEqual(fetch.call_count,1)
                 self.assertEqual(radar_v4.load()["last_summary_bucket"],f.bucket(now,"day"))
 
+    def test_valid_external_flow_can_report_when_exchange_futures_fail(self):
+        now=clock("12:00")
+        source={"fut_last":39000,"fut_id":"TXFA7-F","quote_date":"20261221",
+                "quote_time":"120000","option_error":"stale exchange quote"}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            with patch.object(radar_v4,"DATA",directory),patch.object(radar_v4,"STATE",directory/"state.json"), \
+                 patch.object(main,"now_taipei",return_value=now),patch.object(main,"fetch_live",return_value=source), \
+                 patch.object(radar_v4,"deliver") as send, \
+                 patch.dict(os.environ,{"FORCE_SEND":"0","DRY_RUN":"0","TXO_FLOW_API_URL":"https://example.test/data"}), \
+                 patch.object(f,"fetch",return_value=record("12:00")["snapshot"]):
+                self.assertEqual(radar_v4.run(main),1)
+                self.assertIn("只展示第三方有效籌碼",send.call_args.args[1])
+                self.assertTrue(send.call_args.kwargs["private"])
+                self.assertEqual(radar_v4.load().get("market_rows",[]),[])
+
     def test_render_never_cross_confirms_wrong_expiry(self):
         a=record("12:00");b=record("12:05",price=38900,cs=130,pb=130)
         m={"expiry":"2026-12-25T13:30:00+08:00","ts":b["snapshot"]["ts"],
