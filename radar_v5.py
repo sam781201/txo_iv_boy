@@ -331,8 +331,10 @@ def export(rows,directory):
     fields=["ts","session_id","fut_month","fut_id","fut","open","ref","night_close","night_source","high","low","fut_volume","expiry","call15","put15","ratio","option_error"]
     extra=["level","direction","event","gap_pct","night_gap_pct","giveback_pct","iv_horizon","price_move","call_change_pp","put_change_pp","rr_change_pp","down_evidence","up_evidence","opening_range","recent_range"]
     pressure_fields=["pressure_direction","pressure_signal","pressure_basis","pressure_accelerating","pressure_after_fade","pressure_short_rate_ppm","pressure_prior_rate_ppm","pressure_window5","pressure_window15","pressure_event"]
+    wing_keys=[side+str(d) for side in ("C","P") for d in (10,15,25)]
+    wing_fields=[k+suffix for k in wing_keys for suffix in ("_iv","_contract","_delta")]
     with (directory/"v5_snapshots.csv").open("w",encoding="utf-8-sig",newline="") as f:
-        w=csv.DictWriter(f,fieldnames=fields+extra+pressure_fields);w.writeheader()
+        w=csv.DictWriter(f,fieldnames=fields+extra+pressure_fields+wing_fields);w.writeheader()
         for q in rows:
             a=q["radar"];line={k:q.get(k) for k in fields}
             line.update({k:a.get(k) for k in extra});line["event"]=q.get("event")
@@ -345,6 +347,11 @@ def export(rows,directory):
                 val=q.get(name) if key=="event" else pressure.get(key)
                 if key in ("window5","window15") and val is not None:val=json.dumps(val,ensure_ascii=False)
                 line[name]=val
+            for key in wing_keys:
+                wing=(q.get("wings") or {}).get(key,{})
+                line[key+"_iv"]=wing.get("iv",q.get("call15" if key=="C15" else "put15") if key in ("C15","P15") else None)
+                line[key+"_contract"]=wing.get("contract")
+                line[key+"_delta"]=wing.get("delta")
             w.writerow(line)
     report=backtest(rows)
     with (directory/"v5_backtest.csv").open("w",encoding="utf-8-sig",newline="") as f:
