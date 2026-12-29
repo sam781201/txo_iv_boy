@@ -209,6 +209,84 @@ class V52Tests(unittest.TestCase):
         self.assertIn("IV暫停",msg)
         self.assertNotIn("偏空｜",msg)
 
+    def test_v54_delayed_samples_still_report_real_iv_without_short_signal(self):
+        def observation(time,price,c,p,**kw):
+            return dict(dict(ts=clock(time).isoformat(),session_id="2026-12-22/day",
+                fut_month="202701",fut=price,expiry="2026-12-23T13:30:00+08:00",
+                call15=c,put15=p,open=38720,low=38301,high=39279,option_error=None),
+                **kw)
+        old=observation("09:10",38547,.4311,.4916)
+        cur=observation("11:18",39230,.4050,.4375,wings={
+            "C10":{"contract":"C40150","iv":.4054},"P10":{"contract":"P37800","iv":.4492},
+            "C15":{"contract":"C39950","iv":.4050},"P15":{"contract":"P38050","iv":.4375}})
+        cur["pressure"]=radar_v4.v5.pressure_assess(cur,[old])
+        cur["radar"]={"direction":None,"evidence":{"up":[],"down":[]},"available":{"iv":False}}
+        self.assertIsNone(cur["pressure"]["window5"])
+        self.assertIsNone(cur["pressure"]["window15"])
+        self.assertIsNone(cur["pressure"]["direction"])
+        msg=radar_v4.brief_report(clock("11:18"),cur,{"error":"籌碼來源 HTTP 401"},[],
+            due=True,previous=old,market_history=[old])
+        for frag in ("128.0 分","40,150","37,800","15Δ偏斜","+683","-2.61","-5.41",
+                     "接近本盤高點","端點比較，非短線警訊","HTTP 401","短線方向未確認"):
+            self.assertIn(frag,msg)
+        self.assertNotIn("連續可比IV變化",msg)
+        self.assertNotIn("偏多｜",msg)
+        # Expiry, session, contract and future timestamps cannot be used as a baseline.
+        for other in (dict(old,expiry="2026-12-25T13:30:00+08:00"),
+                      dict(old,session_id="2026-12-21/day"),dict(old,fut_month="202702"),
+                      dict(old,ts=clock("11:19").isoformat()),dict(old,option_error="invalid")):
+            lines=radar_v4.observed_iv_lines(cur,[other])
+            self.assertIn("尚無本盤同契約有效IV基準；本次已保存",lines)
+            self.assertFalse(any("上次有效比較" in x for x in lines))
+        self.assertEqual(radar_v4.observed_iv_lines(dict(cur,option_error="bad"),[old]),[])
+
+    def test_v54_continuous_windows_and_latest_observation_are_separate(self):
+        def obs(t):
+            return dict(ts=clock(t).isoformat(),session_id="2026-12-22/day",
+                fut_month="202701",expiry="2026-12-23T13:30:00+08:00",
+                fut=39000,call15=.4,put15=.45)
+        old=[obs(t) for t in ("11:30","11:35","11:40","11:45","11:50","11:55")]
+        cur=obs("12:00")
+        lines=radar_v4.observed_iv_lines(cur,old)
+        self.assertTrue(any(all(f"{n}分（實際" in s for n in (5,10,15,30)) for s in lines))
+        self.assertTrue(any("實際隔 5.0 分" in s for s in lines))
+        old[-1]["option_error"]="bad"
+        lines=radar_v4.observed_iv_lines(cur,old)
+        self.assertTrue(any("實際隔 10.0 分" in s for s in lines))
+        self.assertFalse(any("連續可比IV變化" in s for s in lines))
+
+    def test_v54_every_distinct_opening_execution_saves_full_wings_and_csv(self):
+        import csv
+        now=clock("09:00")
+        source={"fut_last":39000,"fut_open":39000,"fut_high":39015,"fut_low":38990,
+                "fut_ref":39000,"fut_volume":42,"fut_id":"TXFA7-F","quote_date":"20261222",
+                "quote_time":"090000","expiry":datetime.fromisoformat("2026-12-23T13:30:00+08:00"),
+                "chain":[]}
+        wings={side+str(d):{"contract":side+str(39000+(100 if side=="C" else -100)*d),
+                            "iv":.42,"delta":d/100*(1 if side=="C" else -1)}
+               for side in ("C","P") for d in (10,15,25)}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            with patch.object(radar_v4,"DATA",directory),patch.object(radar_v4,"STATE",directory/"state.json"), \
+                 patch.object(main,"now_taipei",return_value=now),patch.object(main,"fetch_live",return_value=source), \
+                 patch.object(main,"fetch_night_close",return_value=None),patch.object(radar_v4,"deliver"), \
+                 patch.object(radar_v4,"wing_iv",return_value=(wings,{}, {},39000)), \
+                 patch.dict(os.environ,{"FORCE_SEND":"0","DRY_RUN":"0","TXO_FLOW_API_URL":"","V5_OPENING_WATCH":"1"}):
+                self.assertEqual(radar_v4.run(main),0)
+                main.now_taipei.return_value=clock("09:01")
+                source["quote_time"]="090100"
+                self.assertEqual(radar_v4.run(main),0)
+                self.assertEqual(radar_v4.run(main),0) # repeated timestamp is not a new observation
+                state=radar_v4.load()
+                self.assertEqual(len(state["market_rows"]),2)
+                self.assertEqual(len(state["rows"]),1) # original A-F cadence stays unchanged
+                self.assertEqual(state["market_rows"][-1]["wings"],wings)
+                with (directory/"v5_snapshots.csv").open(encoding="utf-8-sig") as handle:
+                    saved=list(csv.DictReader(handle))
+                self.assertEqual(len(saved),2)
+                self.assertEqual(saved[-1]["C10_contract"],wings["C10"]["contract"])
+                self.assertEqual(saved[-1]["P25_iv"],"0.42")
+
     def test_render_never_cross_confirms_wrong_expiry(self):
         a=record("12:00");b=record("12:05",price=38900,cs=130,pb=130)
         m={"expiry":"2026-12-25T13:30:00+08:00","ts":b["snapshot"]["ts"],
