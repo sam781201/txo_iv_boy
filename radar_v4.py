@@ -21,7 +21,7 @@ NAMES = {"A":"底部背離", "B":"多方轉折", "C":"上漲加速",
 COST = 100.0  # TWD round trip, configurable assumption, includes estimated fees/tax only
 MAX_SPREAD = .35
 MAX_AGE = 180
-RELEASE = "V5.3.1"
+RELEASE = "V5.4"
 PARITY_BAND = 1000
 MAX_PARITY_PAIRS = 7
 MAX_ROWS = 9000
@@ -497,22 +497,76 @@ def periodic_context(s,now,session,sid,force=False):
     rec=flow.poll(s,now,session,sid,b) if due or force else None
     return b,due,rec
 
+def observed_iv_lines(m, market_history):
+    """Informational comparison only; never changes strict radar/pressure signals."""
+    if m.get("option_error") or not m.get("expiry"):
+        return []
+    wings=m.get("wings") or {}
+    lines=[]
+    for delta in (10,15,25):
+        items=[]
+        for side,field in (("C","call15"),("P","put15")):
+            wing=wings.get(side+str(delta),{})
+            value=wing.get("iv",m.get(field) if delta==15 else None)
+            if not v5.positive(value):continue
+            contract=wing.get("contract") or ""
+            strike=f"{int(contract[1:]):,}" if re.fullmatch(side+r"\d+",contract) else "履約價缺值"
+            items.append(f"{side} {strike} {value*100:.1f}%")
+        if items:lines.append(f"{delta}Δ｜"+"／".join(items))
+    if wings and lines:lines.append("履約價為最接近目標Δ的契約；IV為目標Δ估值")
+    if not v5.pressure_valid(m):
+        if lines:lines.append("15Δ雙側IV不足，僅顯示有效單側數據")
+        return lines
+    c,p=m["call15"],m["put15"]
+    skew=100*(p-c)
+    lines.append(f"15Δ偏斜：Put－Call {skew:+.2f}百分點"
+                 +("（下跌風險溢價較高）" if skew>0 else "（上漲風險溢價較高）" if skew<0 else "（雙側相同）"))
+    comparable=[q for q in market_history if v5.same_market(m,q)
+                and q.get("expiry")==m["expiry"] and v5.pressure_valid(q)
+                and v5.elapsed(m,q)>0]
+    if comparable:
+        old=max(comparable,key=v5.ts)
+        dt=v5.elapsed(m,old)
+        dc,dp=100*(c-old["call15"]),100*(p-old["put15"])
+        change=dp-dc
+        lines.append(f"上次有效比較（{old['ts'][11:16]}，實際隔 {dt:.1f} 分）："
+                     f"期貨 {m['fut']-old['fut']:+,.0f}點，C IV {dc:+.2f}／P IV {dp:+.2f}百分點")
+        if dc<0 and dp<0:desc="雙邊IV降溫"
+        elif dc>0 and dp>0:desc="雙邊IV升溫"
+        else:desc="雙側IV變化不同"
+        if change<-.000001:desc+="；Put相對風險溢價縮小"
+        elif change>.000001:desc+="；Put相對風險溢價擴大"
+        lines.append(desc+"（端點比較，非短線警訊）")
+    else:
+        lines.append("尚無本盤同契約有效IV基準；本次已保存")
+    windows=[]
+    for h in HORIZONS:
+        w=v5.pressure_window(m,market_history,h)
+        if w:windows.append(f"{h}分（實際{w['minutes']:.1f}）C{w['call_pp']:+.2f}/P{w['put_pp']:+.2f}")
+    if windows:lines.append("連續可比IV變化（百分點）："+"；".join(windows))
+    return lines
+
 def brief_report(now, m, rec, history, *, due=False, previous=None, active=(),
                  ended=(), extra=(), downgrade=False, recovery=False,
-                 exchange_status="期貨／IV資料暫停"):
+                 exchange_status="期貨／IV資料暫停", market_history=()):
     """Translate the existing research rules into a concise, quality-gated report."""
     side_name={"up":"偏多","down":"偏空"}
-    reasons=[]; directions=set(); levels=[]; notes=[]
+    reasons=[]; directions=set(); levels=[]; notes=[]; observations=[]
     q=rec.get("snapshot") if rec else None
     if m:
         price=m["fut"]
         price_line=f"台指期 {price:,.0f} 點"
         if previous and v5.same_market(m,previous):
             dt=v5.elapsed(m,previous)
-            if 0<dt<=(8 if m["session_id"].endswith("/day") else 20):
-                price_line+=f"｜近{dt:.0f}分 {price-previous['fut']:+,.0f} 點"
+            if dt>0:
+                price_line+=f"｜距上次 {dt:.1f}分 {price-previous['fut']:+,.0f} 點"
         if v5.positive(m.get("open")):
             price_line+=f"｜較開盤 {price-m['open']:+,.0f} 點"
+        low,high=m.get("low"),m.get("high")
+        if v5.positive(low) and v5.positive(high) and low<high and low<=price<=high:
+            pos=(price-low)/(high-low)
+            desc="接近本盤高點" if pos>=.8 else "接近本盤低點" if pos<=.2 else "位於本盤區間中段"
+            observations.append(f"價格：{desc}，距低點 {price-low:,.0f}／距高點 {high-price:,.0f} 點")
         a=m["radar"]; p=m.get("pressure") or {}
         if a["direction"]=="mixed":directions.update(("up","down"))
         elif a["direction"] in side_name:directions.add(a["direction"])
@@ -532,9 +586,12 @@ def brief_report(now, m, rec, history, *, due=False, previous=None, active=(),
             reasons.append("IV："+iv_words)
         elif m.get("option_error"):
             notes.append("IV暫停（報價品質不足）")
+        elif not v5.pressure_valid(m):
+            notes.append("IV雙側資料不足（部分有效值仍顯示）")
         elif not (p.get("window5") or p.get("window15")):
-            notes.append("IV歷史資料不足")
+            notes.append("本次IV有效；缺連續5/15分鐘快照，短線警訊未確認")
         else:notes.append("IV無明顯異動")
+        observations.extend(observed_iv_lines(m,market_history))
         if active:
             directions.update(d for d,keys in (("up","ABC"),("down","DEF")) if any(k in keys for k in active))
             reasons.append("其他警訊："+"、".join(NAMES[k] for k in active))
@@ -572,6 +629,8 @@ def brief_report(now, m, rec, history, *, due=False, previous=None, active=(),
     elif rec:
         error=rec.get("error") or ""
         why=("連線逾時" if "逾時" in error else "限流／服務暫停" if "限流" in error
+             else "HTTP 401（授權失敗）" if "HTTP 401" in error
+             else "HTTP 403（權限不足）" if "HTTP 403" in error
              else "尚未設定" if "尚未設定" in error else "資料未取得或不合格")
         notes.append("籌碼未判讀（"+why+"）")
     else:notes.append("本輪未更新籌碼")
@@ -584,12 +643,13 @@ def brief_report(now, m, rec, history, *, due=False, previous=None, active=(),
     elif not m:
         outlook="⚪ 資料不足，暫不判方向";watch="等待期交所行情恢復，不以單一來源推斷"
     elif not (a["available"]["iv"] or (p.get("window5") or p.get("window15"))):
-        outlook="⚪ 資料不足，方向未確認";watch="等待更多可比選擇權快照"
+        outlook="⚪ 短線方向未確認";watch="觀察價格位置及IV端點變化；等待連續短線快照"
     else:
         outlook="🟡 暫無明確轉折訊號";watch="觀察前高低突破及選擇權風險是否同步"
     lines=[f"TXO IV {RELEASE}｜{now:%m/%d %H:%M}｜"+("定期分析" if due else "異動更新"),
            outlook,price_line,"原因："]
     lines.extend("・"+reason for reason in reasons or ["目前沒有足夠的同向警訊"])
+    if observations:lines.extend(observations)
     if extra:lines.append("異動："+"；".join(extra))
     if downgrade or ended:lines.append("原警訊部分消退，並非反向確認")
     if recovery:lines.append("✅ 行情或IV資料已恢復")
@@ -712,7 +772,7 @@ def run(legacy):
     m=dict(ts=qt.isoformat(),session_id=sid,fut_id=d["fut_id"],fut_month=month,
            fut=d["fut_last"],open=d.get("fut_open"),ref=d.get("fut_ref"),
            high=d.get("fut_high"),low=d.get("fut_low"),fut_volume=d.get("fut_volume"),
-           expiry=expiry.isoformat() if expiry else None,call15=iv(row,"C") if row else None,
+           expiry=expiry.isoformat() if expiry else None,wings=wings,call15=iv(row,"C") if row else None,
            put15=iv(row,"P") if row else None,ratio=ratio,option_error=option_error,
            night_close=None,night_source=None)
     # Source opening price must be positive and consistent with observed cumulative extremes.
@@ -747,6 +807,11 @@ def run(legacy):
                    m["radar"]["level"]<previous["radar"]["level"])
     s["market_rows"]=(market+[m])[-MAX_ROWS:]
     save(s);export(s);v5.export(s["market_rows"],DATA)
+    print(f"V5.4 snapshot saved: ts={m['ts']}; market_rows={len(s['market_rows'])}; "
+          f"valid_IV={v5.pressure_valid(m)}; wings={len(wings)}; "
+          f"previous_gap_min={v5.elapsed(m,previous):.2f}" if previous else
+          f"V5.4 snapshot saved: ts={m['ts']}; market_rows={len(s['market_rows'])}; "
+          f"valid_IV={v5.pressure_valid(m)}; wings={len(wings)}; no prior session sample")
     title=f"TXO IV {RELEASE}｜{now:%m/%d %H:%M} 台灣\n行情時間 {m['ts'][11:19]}｜{sid}｜{month}"
     msg=title+"\n"+v5.render(m)
     if option_error:
@@ -758,6 +823,8 @@ def run(legacy):
         msg+="\n\n【IV快照；原A～F每約5分鐘評估】"
         for delta in (10,15,25):
             msg+=f"\n{delta}Δ｜"+ "／".join(wing_display(wings.get(side+str(delta),{}),side) for side in ("C","P"))
+    if row:
+        msg+="\n\n【本盤有效IV比較（非額外警訊）】\n"+"\n".join(observed_iv_lines(m,market))
     if downgrade:msg+="\n預警降級：原條件不再完整成立／資料不足，非自動停損。"
     if ended:msg+="\n原A～F不再成立："+",".join(ended)+"（非自動停損）"
     if extra:msg+="\n異動："+"；".join(extra)
@@ -773,7 +840,7 @@ def run(legacy):
     notify_quality=bool(option_error and s["option_fail"] in (1,3))
     if force or due or futures_recovered or option_recovered or notify_quality or m["event"] or m["pressure_event"] or downgrade or (session=="day" and previous is None) or new or ended or extra:
         if due:msg+="\n定期分析："+("日盤約5分鐘" if session=="day" else "夜盤約15分鐘")
-        send_periodic(legacy,s,b,due,rec,msg,dry,m,brief=dict(now=report_now,previous=previous,active=active,ended=ended,extra=extra,downgrade=downgrade,recovery=futures_recovered or option_recovered))
+        send_periodic(legacy,s,b,due,rec,msg,dry,m,brief=dict(now=report_now,previous=previous,active=active,ended=ended,extra=extra,downgrade=downgrade,recovery=futures_recovered or option_recovered,market_history=market))
     else:print(msg)
     return 0
 
